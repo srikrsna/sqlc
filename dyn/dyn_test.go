@@ -102,8 +102,8 @@ func TestParseDirectives(t *testing.T) {
 }
 
 func TestParseOptions(t *testing.T) {
-	globalOpts := `{"sql_package":"pgx/v5","emit_pointers_for_null_types":true,"overrides":[{"db_type":"uuid","nullable":false,"go_type":"github.com/google/uuid.UUID"}]}`
-	pluginOpts := `{"package":"mydb","method_suffix":"Dynamic","filter_prefix":"_q_","rename":{"org_id":"OrgID"},"overrides":[{"column":"users.meta","nullable":true,"go_type":{"import":"encoding/json","type":"RawMessage","pointer":true}}]}`
+	globalOpts := `{"sql_package":"pgx/v5","emit_pointers_for_null_types":true,"inflection_exclude_table_names":["campus"],"overrides":[{"db_type":"uuid","nullable":false,"go_type":"github.com/google/uuid.UUID"}]}`
+	pluginOpts := `{"package":"mydb","method_suffix":"Dynamic","filter_prefix":"_q_","inflection_exclude_table_names":["status"],"rename":{"org_id":"OrgID"},"overrides":[{"column":"users.meta","nullable":true,"go_type":{"import":"encoding/json","type":"RawMessage","pointer":true}}]}`
 
 	req := &plugin.GenerateRequest{
 		GlobalOptions: []byte(globalOpts),
@@ -119,8 +119,12 @@ func TestParseOptions(t *testing.T) {
 	if !opts.EmitPointersForNullTypes {
 		t.Fatal("expected EmitPointersForNullTypes=true from global options")
 	}
-	if len(opts.Overrides) != 1 || opts.Overrides[0].GoType.ImportPath != "encoding/json" || !opts.Overrides[0].GoType.Pointer {
-		t.Fatalf("unexpected overrides: %+v", opts.Overrides)
+	// Plugin overrides should take precedence while preserving global overrides.
+	if len(opts.Overrides) != 2 || opts.Overrides[0].Column != "users.meta" || opts.Overrides[1].DBType != "uuid" {
+		t.Fatalf("expected merged overrides (plugin first, global second), got: %+v", opts.Overrides)
+	}
+	if len(opts.InflectionExcludeTableNames) != 2 {
+		t.Fatalf("expected merged inflection_exclude_table_names, got: %+v", opts.InflectionExcludeTableNames)
 	}
 
 	// Default package from settings.codegen.out
@@ -135,6 +139,14 @@ func TestParseOptions(t *testing.T) {
 	}
 	if opts2.Package != "sqlc" || opts2.MethodSuffix != "Dyn" || opts2.FilterPrefix != "__" {
 		t.Fatalf("unexpected default opts: %+v", opts2)
+	}
+
+	// Unsupported sql_package errors (including dropped pgx/v4).
+	for _, pkg := range []string{"pgx/v4", "pgx/v3", "unknown"} {
+		_, err := dyn.ParseOptions(&plugin.GenerateRequest{PluginOptions: []byte(`{"sql_package":"` + pkg + `"}`)})
+		if err == nil || !strings.Contains(err.Error(), "unsupported sql_package") {
+			t.Fatalf("expected unsupported sql_package error for %q, got %v", pkg, err)
+		}
 	}
 
 	// Invalid JSON errors
@@ -161,6 +173,7 @@ func TestTypeResolutionAndModelMatching(t *testing.T) {
 						Columns: []*plugin.Column{
 							{Name: "id", NotNull: true, Type: &plugin.Identifier{Name: "text"}},
 							{Name: "parent", NotNull: true, IsArray: true, ArrayDims: 1, Type: &plugin.Identifier{Name: "text"}},
+							{Name: "matrix", NotNull: true, IsArray: true, ArrayDims: 2, Type: &plugin.Identifier{Name: "text"}},
 							{Name: "count", NotNull: true, Type: &plugin.Identifier{Name: "int8"}},
 							{Name: "small_num", NotNull: false, Type: &plugin.Identifier{Name: "int2"}},
 							{Name: "mid_num", NotNull: false, Type: &plugin.Identifier{Name: "int4"}},
@@ -168,11 +181,14 @@ func TestTypeResolutionAndModelMatching(t *testing.T) {
 							{Name: "f32", NotNull: true, Type: &plugin.Identifier{Name: "float4"}},
 							{Name: "price", NotNull: false, Type: &plugin.Identifier{Name: "numeric"}},
 							{Name: "active", NotNull: false, Type: &plugin.Identifier{Name: "bool"}},
+							{Name: "raw_json", NotNull: false, Type: &plugin.Identifier{Name: "json"}},
 							{Name: "payload", NotNull: false, Type: &plugin.Identifier{Name: "jsonb"}},
 							{Name: "raw_bytes", NotNull: true, Type: &plugin.Identifier{Name: "bytea"}},
 							{Name: "created_at", NotNull: true, Type: &plugin.Identifier{Name: "timestamptz"}},
+							{Name: "timestamps", NotNull: true, IsArray: true, ArrayDims: 1, Type: &plugin.Identifier{Name: "timestamptz"}},
 							{Name: "deleted_at", NotNull: false, Type: &plugin.Identifier{Name: "timestamp"}},
 							{Name: "due_date", NotNull: false, Type: &plugin.Identifier{Name: "date"}},
+							{Name: "wall_time", NotNull: false, Type: &plugin.Identifier{Name: "timetz"}},
 							{Name: "uid", NotNull: false, Type: &plugin.Identifier{Name: "uuid"}},
 							{Name: "dur", NotNull: false, Type: &plugin.Identifier{Name: "interval"}},
 							{Name: "status", NotNull: false, Type: &plugin.Identifier{Schema: "public", Name: "account_status"}},
@@ -190,6 +206,10 @@ func TestTypeResolutionAndModelMatching(t *testing.T) {
 	if tbl == nil {
 		t.Fatal("expected widgets table")
 	}
+	// Explicit non-existent schema must NOT fall back to public.
+	if got := idxStd.FindTable("missing_schema", "widgets"); got != nil {
+		t.Fatalf("expected nil for explicit missing_schema.widgets, got %v", got)
+	}
 
 	wantStd := map[string]struct {
 		field string
@@ -199,6 +219,7 @@ func TestTypeResolutionAndModelMatching(t *testing.T) {
 	}{
 		"id":         {"string", "string", dyn.KindText, false},
 		"parent":     {"[]string", "[]string", dyn.KindArray, false},
+		"matrix":     {"[][]string", "[][]string", dyn.KindOther, false},
 		"count":      {"int64", "int64", dyn.KindInt, false},
 		"small_num":  {"sql.NullInt16", "int16", dyn.KindInt, true},
 		"mid_num":    {"sql.NullInt32", "int32", dyn.KindInt, true},
@@ -206,11 +227,14 @@ func TestTypeResolutionAndModelMatching(t *testing.T) {
 		"f32":        {"float32", "float32", dyn.KindFloat, false},
 		"price":      {"sql.NullString", "string", dyn.KindNumeric, true},
 		"active":     {"sql.NullBool", "bool", dyn.KindBool, true},
-		"payload":    {"pqtype.NullRawMessage", "json.RawMessage", dyn.KindJSON, true},
+		"raw_json":   {"pqtype.NullRawMessage", "json.RawMessage", dyn.KindJSON, true},
+		"payload":    {"pqtype.NullRawMessage", "json.RawMessage", dyn.KindJSONB, true},
 		"raw_bytes":  {"[]byte", "[]byte", dyn.KindBytes, false},
 		"created_at": {"time.Time", "time.Time", dyn.KindTime, false},
+		"timestamps": {"[]time.Time", "[]time.Time", dyn.KindArray, false},
 		"deleted_at": {"sql.NullTime", "time.Time", dyn.KindTime, true},
 		"due_date":   {"sql.NullTime", "time.Time", dyn.KindTime, true},
+		"wall_time":  {"sql.NullTime", "time.Time", dyn.KindTime, true},
 		"uid":        {"uuid.NullUUID", "uuid.UUID", dyn.KindUUID, true},
 		"dur":        {"sql.NullInt64", "int64", dyn.KindInt, true},
 		"status":     {"NullAccountStatus", "AccountStatus", dyn.KindEnum, true},
@@ -231,15 +255,56 @@ func TestTypeResolutionAndModelMatching(t *testing.T) {
 	idxPGX := dyn.BuildCatalogIndex(&plugin.GenerateRequest{Catalog: cat}, optsPGX)
 	for _, col := range tbl.Columns {
 		ti := idxPGX.ResolveColumnType(col, optsPGX)
-		if col.Name == "parent" && ti.NeedsPQArray {
-			t.Error("pgx/v5 should not set NeedsPQArray")
+		switch col.Name {
+		case "parent":
+			if ti.NeedsPQArray {
+				t.Error("pgx/v5 should not set NeedsPQArray")
+			}
+		case "mid_num":
+			if ti.FieldGoType != "*int32" {
+				t.Errorf("pgx/v5 pointer null mid_num: got %s, want *int32", ti.FieldGoType)
+			}
+		case "status":
+			if ti.FieldGoType != "*AccountStatus" {
+				t.Errorf("pgx/v5 pointer null status: got %s, want *AccountStatus", ti.FieldGoType)
+			}
+		case "timestamps":
+			if ti.FieldGoType != "[]pgtype.Timestamptz" || ti.ElemGoType != "pgtype.Timestamptz" {
+				t.Errorf("pgx/v5 timestamptz[]: got %+v, want []pgtype.Timestamptz", ti)
+			}
+		case "wall_time":
+			if ti.FieldGoType != "interface{}" || ti.Kind != dyn.KindOther {
+				t.Errorf("pgx/v5 timetz: got %+v, want interface{} (KindOther)", ti)
+			}
 		}
-		if col.Name == "mid_num" && ti.FieldGoType != "*int32" {
-			t.Errorf("pgx/v5 pointer null mid_num: got %s, want *int32", ti.FieldGoType)
-		}
-		if col.Name == "status" && ti.FieldGoType != "*AccountStatus" {
-			t.Errorf("pgx/v5 pointer null status: got %s, want *AccountStatus", ti.FieldGoType)
-		}
+	}
+
+	// Test override edge cases: *[]T vs []*T, integer normalization, array override ElemGoType.
+	optsOv, err := dyn.ParseOptions(&plugin.GenerateRequest{
+		Catalog: cat,
+		PluginOptions: []byte(`{
+			"overrides": [
+				{"db_type":"integer","nullable":false,"go_type":"int"},
+				{"column":"widgets.parent","nullable":false,"go_type":"*[]string"},
+				{"column":"widgets.matrix","nullable":false,"go_type":"[]*string"}
+			]
+		}`),
+	})
+	if err != nil {
+		t.Fatalf("ParseOptions override test failed: %v", err)
+	}
+	idxOv := dyn.BuildCatalogIndex(&plugin.GenerateRequest{Catalog: cat}, optsOv)
+	intCol := &plugin.Column{Name: "n", NotNull: true, Type: &plugin.Identifier{Name: "integer"}}
+	if ti := idxOv.ResolveColumnType(intCol, optsOv); ti.FieldGoType != "int" || ti.Kind != dyn.KindInt {
+		t.Errorf("integer override: got %+v, want int/KindInt", ti)
+	}
+	parentCol := &plugin.Column{Name: "parent", NotNull: true, IsArray: true, ArrayDims: 1, Table: &plugin.Identifier{Name: "widgets"}, Type: &plugin.Identifier{Name: "text"}}
+	if ti := idxOv.ResolveColumnType(parentCol, optsOv); ti.FieldGoType != "*[]string" || ti.ElemGoType != "string" || ti.Kind != dyn.KindArray {
+		t.Errorf("parent *[]string override: got %+v, want FieldGoType=*[]string ElemGoType=string KindArray", ti)
+	}
+	matrixCol := &plugin.Column{Name: "matrix", NotNull: true, IsArray: true, ArrayDims: 2, Table: &plugin.Identifier{Name: "widgets"}, Type: &plugin.Identifier{Name: "text"}}
+	if ti := idxOv.ResolveColumnType(matrixCol, optsOv); ti.FieldGoType != "[]*string" {
+		t.Errorf("matrix []*string override: got %+v, want FieldGoType=[]*string", ti)
 	}
 }
 
@@ -272,6 +337,37 @@ func TestAnalyzerErrorCases(t *testing.T) {
 				Comments: []string{" dynamic: select"},
 			},
 			wantErr: "-- dynamic: select requires a row-returning query",
+		},
+		{
+			name: "select on UNION query",
+			query: &plugin.Query{
+				Name:     "BadUnionSelect",
+				Cmd:      ":many",
+				Text:     "SELECT id, name FROM items UNION SELECT id, name FROM items",
+				Comments: []string{" dynamic: select"},
+				Columns: []*plugin.Column{
+					{Name: "id", NotNull: true, Type: &plugin.Identifier{Name: "text"}},
+					{Name: "name", NotNull: true, Type: &plugin.Identifier{Name: "text"}},
+				},
+			},
+			wantErr: "UNION/INTERSECT/EXCEPT",
+		},
+		{
+			name: "sqlc.slice in dynamic query",
+			query: &plugin.Query{
+				Name:     "BadSlice",
+				Cmd:      ":many",
+				Text:     "SELECT id FROM items WHERE id = ANY($1) AND $2",
+				Comments: []string{" dynamic: order"},
+				Columns: []*plugin.Column{
+					{Name: "id", NotNull: true, Type: &plugin.Identifier{Name: "text"}},
+				},
+				Params: []*plugin.Parameter{
+					{Number: 1, Column: &plugin.Column{Name: "ids", IsSqlcSlice: true, Type: &plugin.Identifier{Name: "text"}}},
+					{Number: 2, Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
+				},
+			},
+			wantErr: "sqlc.slice",
 		},
 		{
 			name: "order on update query",
@@ -376,6 +472,16 @@ func TestGenerateSkipsStaticQueries(t *testing.T) {
 					Column: &plugin.Column{Name: "__id", NotNull: true, IsNamedParam: true, Type: &plugin.Identifier{Name: "text"}},
 				}},
 			},
+			{
+				// Static query with sqlc.slice must still be skipped cleanly.
+				Name: "StaticSliceQuery",
+				Cmd:  ":many",
+				Text: "SELECT id FROM items WHERE id IN (/*SLICE:ids*/?)",
+				Params: []*plugin.Parameter{{
+					Number: 1,
+					Column: &plugin.Column{Name: "ids", IsSqlcSlice: true, Type: &plugin.Identifier{Name: "text"}},
+				}},
+			},
 		},
 	}
 	resp, err := dyn.Generate(context.Background(), req)
@@ -389,13 +495,10 @@ func TestGenerateSkipsStaticQueries(t *testing.T) {
 
 // TestEndToEndSqlcGenerate builds the real sqlc-gen-dyn binary, runs real `sqlc generate`
 // alongside built-in `gen.go` in the same Go package, and compiles + runs a Go test suite
-// exercising every generated dynamic API (SELECT, WHERE, CTEs, JOINs, ORDER BY, UPDATE, DELETE,
-// single-column generic SelectCol, fail-closed FALSE default, parameter renumbering, LIKE escaping,
-// arrays, JSONB, enums, custom filter_prefix, and pgx/v5 mode).
+// exercising every generated dynamic API across database/sql, pgx/v5, and pgx/v5 with all flags.
 func TestEndToEndSqlcGenerate(t *testing.T) {
 	sqlcBin, err := exec.LookPath("sqlc")
 	if err != nil {
-		// Check ~/go/bin/sqlc
 		home, _ := os.UserHomeDir()
 		candidate := filepath.Join(home, "go", "bin", "sqlc")
 		if _, statErr := os.Stat(candidate); statErr == nil {
@@ -415,14 +518,17 @@ func TestEndToEndSqlcGenerate(t *testing.T) {
 	}
 
 	t.Run("stdlib_database_sql", func(t *testing.T) {
-		runE2ECase(t, sqlcBin, pluginBin, "database/sql", false)
+		runE2ECase(t, sqlcBin, pluginBin, "database/sql", false, false)
 	})
 	t.Run("pgx_v5", func(t *testing.T) {
-		runE2ECase(t, sqlcBin, pluginBin, "pgx/v5", true)
+		runE2ECase(t, sqlcBin, pluginBin, "pgx/v5", true, false)
+	})
+	t.Run("pgx_v5_all_flags", func(t *testing.T) {
+		runE2ECase(t, sqlcBin, pluginBin, "pgx/v5", true, true)
 	})
 }
 
-func runE2ECase(t *testing.T, sqlcBin, pluginBin, sqlPackage string, isPGX bool) {
+func runE2ECase(t *testing.T, sqlcBin, pluginBin, sqlPackage string, isPGX, allFlags bool) {
 	t.Helper()
 	projDir := t.TempDir()
 
@@ -436,8 +542,10 @@ CREATE TABLE accounts (
 	email TEXT NOT NULL,
 	status account_status NOT NULL DEFAULT 'active',
 	address JSONB,
+	legacy_meta JSON,
 	entitlements INTEGER NOT NULL DEFAULT 0,
 	last_verify_time TIMESTAMPTZ,
+	audit_times TIMESTAMPTZ[] NOT NULL DEFAULT '{}',
 	update_time TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -460,6 +568,13 @@ CREATE TABLE credentials (
 	queriesSQL := `
 -- name: GetAccountStatic :one
 SELECT * FROM accounts WHERE id = $1;
+
+-- name: ListAccountsFull :many
+-- dynamic: select, order
+SELECT id, parent, org_name, email, status, address, legacy_meta, entitlements, last_verify_time, audit_times, update_time
+FROM accounts
+WHERE sqlc.arg('__filter') -- trailing comment
+;
 
 -- name: ListCredentials :many
 -- dynamic: select, order
@@ -489,12 +604,13 @@ LIMIT 1;
 -- name: ListRecipientStats :many
 -- dynamic: select, order
 WITH base AS (
-  SELECT id, recipient_email, recipient_name, parent, published, void
+  SELECT id, recipient_email, recipient_name, parent, published, void, publish_time
   FROM credentials
   WHERE sqlc.arg('__creds')
 )
 SELECT recipient_email,
-       count(*) AS credential_count
+       count(*) AS credential_count,
+       max(publish_time) AS latest_publish
 FROM base
 GROUP BY recipient_email
 HAVING sqlc.arg('__agg')
@@ -515,6 +631,12 @@ SET update_time = now(), org_name = org_name, email = email,
 WHERE id = sqlc.arg('id') AND sqlc.arg('__filter')
 RETURNING id, org_name, email, entitlements, last_verify_time;
 
+-- name: UpdateAccountAllOverridable :execrows
+-- dynamic: update(*)
+UPDATE accounts
+SET update_time = sqlc.arg('update_time'), parent = ARRAY['default', 'root']
+WHERE id = sqlc.arg('id');
+
 -- name: UpdateCredentialAll :execrows
 -- dynamic: update(*)
 UPDATE credentials
@@ -526,20 +648,39 @@ DELETE FROM credentials
 WHERE sqlc.arg('__filter');
 `
 
-	// Read local go.mod to discover cached versions for the temp project.
-	goModContent := "module example.com/e2etest\n\ngo 1.24\n\nrequire (\n"
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pkgName := "db"
+	if allFlags {
+		// Also verify generating into `package sqlc` works cleanly alongside `import "github.com/srikrsna/sqlc"`.
+		pkgName = "sqlc"
+	}
+
+	goModContent := "module example.com/e2etest\n\ngo 1.24\n\nrequire (\n\tgithub.com/srikrsna/sqlc v0.0.0\n"
 	if isPGX {
 		goModContent += "\tgithub.com/jackc/pgx/v5 v5.9.2\n"
 	} else {
 		goModContent += "\tgithub.com/lib/pq v1.12.3\n\tgithub.com/sqlc-dev/pqtype v0.3.0\n"
 	}
-	goModContent += ")\n"
+	goModContent += ")\n\nreplace github.com/srikrsna/sqlc => " + repoRoot + "\n"
 
-	sqlcYAML := "version: \"2\"\nplugins:\n  - name: dyn\n    process:\n      cmd: " + pluginBin + "\nsql:\n  - engine: postgresql\n    schema: schema.sql\n    queries: queries.sql\n    gen:\n      go:\n        package: db\n        out: db\n        sql_package: " + sqlPackage + "\n"
+	extraFlagsYAML := ""
+	if allFlags {
+		extraFlagsYAML = "        emit_pointers_for_null_types: true\n        emit_params_struct_pointers: true\n        emit_result_struct_pointers: true\n        emit_methods_with_db_argument: true\n        emit_empty_slices: true\n"
+	}
+	extraPluginYAML := ""
+	if allFlags {
+		extraPluginYAML = "          emit_pointers_for_null_types: true\n          emit_params_struct_pointers: true\n          emit_result_struct_pointers: true\n          emit_methods_with_db_argument: true\n          emit_empty_slices: true\n          wrap_errors: true\n"
+	}
+
+	sqlcYAML := "version: \"2\"\nplugins:\n  - name: dyn\n    process:\n      cmd: " + pluginBin + "\nsql:\n  - engine: postgresql\n    schema: schema.sql\n    queries: queries.sql\n    gen:\n      go:\n        package: " + pkgName + "\n        out: db\n        sql_package: " + sqlPackage + "\n" + extraFlagsYAML
 	if !isPGX {
 		sqlcYAML += "        emit_prepared_queries: true\n"
 	}
-	sqlcYAML += "    codegen:\n      - out: db\n        plugin: dyn\n        options:\n          package: db\n          sql_package: " + sqlPackage + "\n"
+	sqlcYAML += "    codegen:\n      - out: db\n        plugin: dyn\n        options:\n          package: " + pkgName + "\n          sql_package: " + sqlPackage + "\n" + extraPluginYAML
 
 	if err := os.WriteFile(filepath.Join(projDir, "go.mod"), []byte(goModContent), 0o644); err != nil {
 		t.Fatal(err)
@@ -561,17 +702,18 @@ WHERE sqlc.arg('__filter');
 		t.Fatalf("sqlc generate failed: %v\n%s", err, out)
 	}
 
-	// Verify generated files exist.
-	for _, fn := range []string{"db/db.go", "db/models.go", "db/queries.sql.go", "db/dyn_helpers.sql.go", "db/queries_dyn.sql.go"} {
+	// Verify generated files exist (and no dyn_helpers.sql.go is emitted).
+	for _, fn := range []string{"db/db.go", "db/models.go", "db/queries.sql.go", "db/queries_dyn.sql.go"} {
 		if _, err := os.Stat(filepath.Join(projDir, fn)); err != nil {
 			t.Fatalf("expected generated file %s: %v", fn, err)
 		}
 	}
+	if _, err := os.Stat(filepath.Join(projDir, "db/dyn_helpers.sql.go")); !os.IsNotExist(err) {
+		t.Fatalf("did not expect db/dyn_helpers.sql.go to be generated")
+	}
 
-	// Write a real Go test inside the generated `db` package that exercises all generated SQL,
-	// parameter renumbering, operators, fail-closed FALSE, partial SELECT, single-col generic helper,
-	// CTE multi-slot filters, joined filters, dynamic ORDER BY, dynamic UPDATE & ErrEmptyUpdate, and DELETE!
-	testCode := generatedPackageTestCode(isPGX)
+	// Write a Go test inside the generated package that exercises generated SQL AND runs methods against a fake DBTX.
+	testCode := generatedPackageTestCode(pkgName, isPGX, allFlags)
 	if err := os.WriteFile(filepath.Join(projDir, "db", "dyn_generated_test.go"), []byte(testCode), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -591,19 +733,255 @@ WHERE sqlc.arg('__filter');
 	}
 }
 
-func generatedPackageTestCode(isPGX bool) string {
-	var rawJSONExpr, nullJSONImport string
+func generatedPackageTestCode(pkgName string, isPGX, allFlags bool) string {
+	var rawJSONExpr, extraImports, runtimeExecTest string
 	if isPGX {
 		rawJSONExpr = `[]byte("{\"k\":\"v\"}")`
+		extraImports = "\t\"github.com/jackc/pgx/v5\"\n\t\"github.com/jackc/pgx/v5/pgconn\"\n\t\"github.com/jackc/pgx/v5/pgtype\"\n\t\"github.com/srikrsna/sqlc\"\n"
 	} else {
 		rawJSONExpr = `json.RawMessage("{\"k\":\"v\"}")`
-		nullJSONImport = "\t\"encoding/json\"\n"
+		extraImports = "\t\"database/sql\"\n\t\"encoding/json\"\n\n\t\"github.com/srikrsna/sqlc\"\n"
 	}
-	return `package db
+
+	if allFlags {
+		// pgx/v5 with emit_methods_with_db_argument + emit_params_struct_pointers + wrap_errors
+		runtimeExecTest = `
+type fakePGXRow struct{ vals []any }
+func (r fakePGXRow) Scan(dest ...any) error {
+	for i := range dest {
+		switch d := dest[i].(type) {
+		case *string:
+			*d = r.vals[i].(string)
+		case *[]string:
+			*d = r.vals[i].([]string)
+		}
+	}
+	return nil
+}
+
+type fakePGXRows struct {
+	pgx.Rows
+	data [][]any
+	idx  int
+}
+func (r *fakePGXRows) Close() {}
+func (r *fakePGXRows) Err() error { return nil }
+func (r *fakePGXRows) Next() bool {
+	if r.idx >= len(r.data) {
+		return false
+	}
+	r.idx++
+	return true
+}
+func (r *fakePGXRows) Scan(dest ...any) error {
+	row := r.data[r.idx-1]
+	for i := range dest {
+		switch d := dest[i].(type) {
+		case *string:
+			*d = row[i].(string)
+		case *[]string:
+			*d = row[i].([]string)
+		}
+	}
+	return nil
+}
+
+type fakePGXDB struct {
+	lastSQL  string
+	lastArgs []any
+	execErr  error
+	rows     [][]any
+}
+func (f *fakePGXDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	f.lastSQL, f.lastArgs = sql, args
+	if f.execErr != nil {
+		return pgconn.CommandTag{}, f.execErr
+	}
+	return pgconn.NewCommandTag("DELETE 3"), nil
+}
+func (f *fakePGXDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	f.lastSQL, f.lastArgs = sql, args
+	return &fakePGXRows{data: f.rows}, nil
+}
+func (f *fakePGXDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	f.lastSQL, f.lastArgs = sql, args
+	return fakePGXRow{vals: f.rows[0]}
+}
+
+func TestRuntimeExecutionAndAllFlags(t *testing.T) {
+	q := New()
+	db := &fakePGXDB{rows: [][]any{{"c1", "alice@example.com"}}}
+
+	// Nil params pointer must NOT panic and must fail closed to FALSE.
+	n, err := q.DeleteCredentialsDyn(context.Background(), db, nil)
+	if err != nil || n != 3 || !strings.Contains(db.lastSQL, "WHERE FALSE") {
+		t.Fatalf("nil params DeleteCredentialsDyn: n=%d err=%v sql=%s", n, err, db.lastSQL)
+	}
+
+	// WrapErrors wraps Exec error.
+	db.execErr = errors.New("boom")
+	if _, err := q.DeleteCredentialsDyn(context.Background(), db, nil); err == nil || !strings.Contains(err.Error(), "query DeleteCredentialsDyn:") {
+		t.Fatalf("expected wrapped error, got %v", err)
+	}
+	db.execErr = nil
+
+	// Runtime :many partial select + scan into []*ListCredentialsRow.
+	f := ListCredentialsFields
+	rows, err := q.ListCredentialsDyn(context.Background(), db, &ListCredentialsDynParams{
+		Published: true,
+		Limit:     5,
+		Select:    []ListCredentialsColumn{f.ID.Col(), f.RecipientEmail.Col()},
+		Filter:    f.True(),
+	})
+	if err != nil || len(rows) != 1 || rows[0].ID != "c1" || rows[0].RecipientEmail != "alice@example.com" {
+		t.Fatalf("unexpected ListCredentialsDyn result: rows=%#v err=%v", rows, err)
+	}
+
+	// Runtime single-col generic helper (:many and :one).
+	db.rows = [][]any{{"alice@example.com"}}
+	emails, err := ListCredentialsCol(context.Background(), q, db, &ListCredentialsDynParams{Published: true, Limit: 5, Filter: f.True()}, f.RecipientEmail)
+	if err != nil || len(emails) != 1 || emails[0] != "alice@example.com" {
+		t.Fatalf("unexpected ListCredentialsCol result: %#v err=%v", emails, err)
+	}
+	db.rows = [][]any{{[]string{"p1", "p2"}}}
+	parent, err := GetCredentialOneCol(context.Background(), q, db, &GetCredentialOneDynParams{Filter: GetCredentialOneFields.True()}, GetCredentialOneFields.Parent)
+	if err != nil || len(parent) != 2 || parent[0] != "p1" {
+		t.Fatalf("unexpected GetCredentialOneCol result: %#v err=%v", parent, err)
+	}
+}
+`
+	} else if isPGX {
+		runtimeExecTest = `
+type fakePGXRow struct{ vals []any }
+func (r fakePGXRow) Scan(dest ...any) error {
+	for i := range dest {
+		switch d := dest[i].(type) {
+		case *string:
+			*d = r.vals[i].(string)
+		case *[]string:
+			*d = r.vals[i].([]string)
+		}
+	}
+	return nil
+}
+type fakePGXRows struct {
+	pgx.Rows
+	data [][]any
+	idx  int
+}
+func (r *fakePGXRows) Close() {}
+func (r *fakePGXRows) Err() error { return nil }
+func (r *fakePGXRows) Next() bool {
+	if r.idx >= len(r.data) {
+		return false
+	}
+	r.idx++
+	return true
+}
+func (r *fakePGXRows) Scan(dest ...any) error {
+	row := r.data[r.idx-1]
+	for i := range dest {
+		switch d := dest[i].(type) {
+		case *string:
+			*d = row[i].(string)
+		case *[]string:
+			*d = row[i].([]string)
+		}
+	}
+	return nil
+}
+type fakePGXDB struct {
+	lastSQL  string
+	lastArgs []any
+	rows     [][]any
+}
+func (f *fakePGXDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	f.lastSQL, f.lastArgs = sql, args
+	return pgconn.NewCommandTag("DELETE 2"), nil
+}
+func (f *fakePGXDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	f.lastSQL, f.lastArgs = sql, args
+	return &fakePGXRows{data: f.rows}, nil
+}
+func (f *fakePGXDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	f.lastSQL, f.lastArgs = sql, args
+	return fakePGXRow{vals: f.rows[0]}
+}
+
+func TestRuntimeExecution(t *testing.T) {
+	db := &fakePGXDB{rows: [][]any{{"c1", "bob@example.com"}}}
+	q := New(db)
+	f := ListCredentialsFields
+	rows, err := q.ListCredentialsDyn(context.Background(), ListCredentialsDynParams{
+		Published: true,
+		Limit:     5,
+		Select:    []ListCredentialsColumn{f.ID.Col(), f.RecipientEmail.Col()},
+		Filter:    f.True(),
+	})
+	if err != nil || len(rows) != 1 || rows[0].ID != "c1" || rows[0].RecipientEmail != "bob@example.com" {
+		t.Fatalf("unexpected ListCredentialsDyn: %#v err=%v", rows, err)
+	}
+	// Verify ListAccountsFullDyn reuses Account model struct (including []pgtype.Timestamptz).
+	var _ func(context.Context, ListAccountsFullDynParams) ([]Account, error) = q.ListAccountsFullDyn
+	var _ []pgtype.Timestamptz = Account{}.AuditTimes
+}
+`
+	} else {
+		runtimeExecTest = `
+type fakeResult int64
+func (f fakeResult) LastInsertId() (int64, error) { return 0, nil }
+func (f fakeResult) RowsAffected() (int64, error) { return int64(f), nil }
+
+type fakeStdDB struct {
+	lastSQL  string
+	lastArgs []any
+}
+func (f *fakeStdDB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	f.lastSQL, f.lastArgs = query, args
+	return fakeResult(4), nil
+}
+func (f *fakeStdDB) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) { return nil, nil }
+func (f *fakeStdDB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) { return nil, nil }
+func (f *fakeStdDB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row { return nil }
+
+func TestRuntimeExecution(t *testing.T) {
+	db := &fakeStdDB{}
+	q := New(db)
+	n, err := q.DeleteCredentialsDyn(context.Background(), DeleteCredentialsDynParams{})
+	if err != nil || n != 4 || !strings.Contains(db.lastSQL, "WHERE FALSE") {
+		t.Fatalf("unexpected DeleteCredentialsDyn: n=%d err=%v sql=%s", n, err, db.lastSQL)
+	}
+	// Verify ListAccountsFullDyn reuses Account model struct.
+	var _ func(context.Context, ListAccountsFullDynParams) ([]Account, error) = q.ListAccountsFullDyn
+}
+`
+	}
+
+	var colChecks string
+	if !allFlags {
+		colChecks = `
+	// 9. Compile-time verification of generic single-column helpers (type inference check!).
+	var _ func(context.Context, *Queries, ListCredentialsDynParams) ([]string, error) = func(ctx context.Context, q *Queries, p ListCredentialsDynParams) ([]string, error) {
+		return ListCredentialsCol(ctx, q, p, ListCredentialsFields.RecipientEmail)
+	}
+	var _ func(context.Context, *Queries, GetCredentialOneDynParams) ([]string, error) = func(ctx context.Context, q *Queries, p GetCredentialOneDynParams) ([]string, error) {
+		return GetCredentialOneCol(ctx, q, p, GetCredentialOneFields.Parent)
+	}
+`
+	}
+
+	var updateTimeVal string
+	if isPGX {
+		updateTimeVal = `pgtype.Timestamptz{Time: now, Valid: true}`
+	} else {
+		updateTimeVal = `now`
+	}
+
+	return `package ` + pkgName + `
 
 import (
 	"context"
-` + nullJSONImport + `	"errors"
+` + extraImports + `	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -684,9 +1062,43 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		if !strings.Contains(qStr, "ILIKE $4 ESCAPE '\\'") {
 			t.Fatalf("expected escaped ILIKE predicate:\n%s", qStr)
 		}
-		// Check escaped LIKE arg
 		if args[3] != "%100\\%\\_test\\\\x%" {
 			t.Fatalf("expected escaped LIKE arg, got %#v", args[3])
+		}
+	}
+
+	// 2b. Plain json column (json_extract_path_text) + trailing comment ORDER BY placement + non-nil empty array Eq([]string{}).
+	{
+		f := ListAccountsFullFields
+		qStr, args, _, err := buildListAccountsFullDynSQL(ListAccountsFullDynParams{
+			Filter: f.And(
+				f.LegacyMeta.PathEq("v1", "schema"),
+				f.Parent.Eq([]string{}),
+			),
+			OrderBy: []ListAccountsFullOrder{f.ID.Asc()},
+		}, nil)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !strings.Contains(qStr, "json_extract_path_text(legacy_meta, $1) = $2") {
+			t.Fatalf("expected json_extract_path_text for plain json column:\n%s", qStr)
+		}
+		// Verify ORDER BY is emitted cleanly and not swallowed by any trailing comment.
+		if !strings.Contains(qStr, "ORDER BY id ASC") {
+			t.Fatalf("expected ORDER BY id ASC:\n%s", qStr)
+		}
+		if cmtIdx := strings.Index(qStr, "-- trailing comment"); cmtIdx != -1 {
+			ordIdx := strings.Index(qStr, "ORDER BY id ASC")
+			if ordIdx > cmtIdx {
+				t.Fatalf("ORDER BY must precede trailing comment:\n%s", qStr)
+			}
+		}
+		if len(args) != 3 {
+			t.Fatalf("expected 3 args, got %d: %#v", len(args), args)
+		}
+		// Ensure empty non-nil slice was NOT turned into nil (which encodes as SQL NULL).
+		if s, ok := args[2].([]string); ok && s == nil {
+			t.Fatalf("expected non-nil empty []string arg, got nil")
 		}
 	}
 
@@ -716,7 +1128,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		}
 	}
 
-	// 4. Multi-slot CTE + HAVING filters.
+	// 4. Multi-slot CTE + HAVING filters (including max(publish_time) inferred as time.Time).
 	{
 		cf := ListRecipientStatsCredsFields
 		af := ListRecipientStatsAggFields
@@ -726,7 +1138,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 			Offset: 10,
 			Select: []ListRecipientStatsColumn{sf.RecipientEmail.Col(), sf.CredentialCount.Col()},
 			Creds:  cf.And(cf.Parent.Contains("acc_1"), cf.Published.Eq(true)),
-			Agg:    af.CredentialCount.Gte(2),
+			Agg:    af.And(af.CredentialCount.Gte(2), af.LatestPublish.Gte(now)),
 			OrderBy: []ListRecipientStatsOrder{
 				sf.CredentialCount.Desc(),
 			},
@@ -737,11 +1149,11 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		if !strings.Contains(qStr, "parent @> ARRAY[$3]::text[]") {
 			t.Fatalf("expected CTE filter:\n%s", qStr)
 		}
-		if !strings.Contains(qStr, "count(*) >= $5") {
-			t.Fatalf("expected HAVING aggregate filter:\n%s", qStr)
+		if !strings.Contains(qStr, "count(*) >= $5") || !strings.Contains(qStr, "max(publish_time) >= $6") {
+			t.Fatalf("expected HAVING aggregate filters:\n%s", qStr)
 		}
-		if len(args) != 5 {
-			t.Fatalf("expected 5 args, got %d: %#v", len(args), args)
+		if len(args) != 6 {
+			t.Fatalf("expected 6 args, got %d: %#v", len(args), args)
 		}
 	}
 
@@ -762,7 +1174,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 	// 6. Dynamic UPDATE: fixed assignment + dynamic Set/Clear/Add/RemoveKey + RETURNING select + ErrEmptyUpdate.
 	{
 		f := UpdateAccountFields
-		if _, _, _, err := buildUpdateAccountDynSQL(UpdateAccountDynParams{ID: "acc_1", Filter: f.True()}, nil); !errors.Is(err, ErrEmptyUpdate) {
+		if _, _, _, err := buildUpdateAccountDynSQL(UpdateAccountDynParams{ID: "acc_1", Filter: f.True()}, nil); !errors.Is(err, sqlc.ErrEmptyUpdate) {
 			t.Fatalf("expected ErrEmptyUpdate, got %v", err)
 		}
 		qStr, args, _, err := buildUpdateAccountDynSQL(UpdateAccountDynParams{
@@ -790,7 +1202,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		}
 	}
 
-	// 6b. Dynamic UPDATE deduplicates repeated SET on same column and overrides fixed SET on same column.
+	// 6b. Dynamic UPDATE deduplicates repeated SET on same column.
 	{
 		f := UpdateAccountFields
 		qStr, args, _, err := buildUpdateAccountDynSQL(UpdateAccountDynParams{
@@ -806,6 +1218,37 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		}
 		if !strings.Contains(qStr, "SET update_time = now(), org_name = $2") || strings.Contains(qStr, "First") || len(args) != 2 || args[1] != "Second" {
 			t.Fatalf("expected last-write-wins SET dedupe, got SQL=%s args=%#v", qStr, args)
+		}
+	}
+
+	// 6c. Overriding a fixed SET with a static param must NOT leave an orphaned $N parameter!
+	{
+		f := UpdateAccountAllOverridableFields
+		customTs := now.Add(time.Hour)
+		// Not overridden: fixed update_time = $2 is kept, dynamic org_name = $3.
+		qStr, args, err := buildUpdateAccountAllOverridableDynSQL(UpdateAccountAllOverridableDynParams{
+			ID:         "acc_1",
+			UpdateTime: ` + updateTimeVal + `,
+			Set:        []UpdateAccountAllOverridableSet{f.OrgName.Set("Acme")},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !strings.Contains(qStr, "SET update_time = $2, parent = ARRAY['default', 'root'], org_name = $3") || !strings.Contains(qStr, "WHERE id = $1") || len(args) != 3 {
+			t.Fatalf("unexpected non-overridden fixed param SQL=%s args=%#v", qStr, args)
+		}
+
+		// Overridden: fixed update_time param is NOT bound at all; SQL uses contiguous $1 and $2!
+		qStr2, args2, err := buildUpdateAccountAllOverridableDynSQL(UpdateAccountAllOverridableDynParams{
+			ID:         "acc_1",
+			UpdateTime: ` + updateTimeVal + `,
+			Set:        []UpdateAccountAllOverridableSet{f.UpdateTime.Set(customTs)},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !strings.Contains(qStr2, "SET parent = ARRAY['default', 'root'], update_time = $2") || !strings.Contains(qStr2, "WHERE id = $1") || len(args2) != 2 {
+			t.Fatalf("expected no orphaned param when overriding fixed SET: SQL=%s args=%#v", qStr2, args2)
 		}
 	}
 
@@ -837,32 +1280,24 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 			t.Fatalf("expected fail-closed DELETE WHERE FALSE, got: %s", qStr)
 		}
 	}
-
-	// 9. Compile-time verification of generic single-column helpers (type inference check!).
-	var _ func(context.Context, *Queries, ListCredentialsDynParams) ([]string, error) = func(ctx context.Context, q *Queries, p ListCredentialsDynParams) ([]string, error) {
-		return ListCredentialsCol(ctx, q, p, ListCredentialsFields.RecipientEmail)
-	}
-	var _ func(context.Context, *Queries, GetCredentialOneDynParams) ([]string, error) = func(ctx context.Context, q *Queries, p GetCredentialOneDynParams) ([]string, error) {
-		return GetCredentialOneCol(ctx, q, p, GetCredentialOneFields.Parent)
-	}
-
-	// 10. Empty In / NotIn semantics.
+` + colChecks + `
+	// 10. Empty In / NotIn and fail-closed empty Or() inside And().
 	{
 		f := ListCredentialsFields
 		qStr, args, _, err := buildListCredentialsDynSQL(ListCredentialsDynParams{
 			Published: true,
 			Limit:     1,
-			Filter:    f.And(f.ID.In(), f.RecipientEmail.NotIn()),
+			Filter:    f.And(f.ID.In(), f.RecipientEmail.NotIn(), f.Or()),
 		}, nil)
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
-		if !strings.Contains(qStr, "(FALSE) AND (TRUE)") || len(args) != 2 {
-			t.Fatalf("unexpected empty In/NotIn SQL: %s, args=%v", qStr, args)
+		if !strings.Contains(qStr, "(FALSE) AND (TRUE) AND (FALSE)") || len(args) != 2 {
+			t.Fatalf("unexpected empty In/NotIn/Or SQL: %s, args=%v", qStr, args)
 		}
 	}
 }
-`
+` + runtimeExecTest
 }
 
 func TestJSONRoundTripOptions(t *testing.T) {
@@ -872,5 +1307,61 @@ func TestJSONRoundTripOptions(t *testing.T) {
 	}
 	if !spec.Pointer || !spec.Slice || spec.ImportPath != "github.com/foo/bar" || spec.Package != "bar" || spec.TypeName != "Baz" {
 		t.Fatalf("unexpected GoTypeSpec: %+v", spec)
+	}
+
+	var v5spec dyn.GoTypeSpec
+	if err := json.Unmarshal([]byte(`"github.com/gofrs/uuid/v5.UUID"`), &v5spec); err != nil {
+		t.Fatal(err)
+	}
+	if v5spec.ImportPath != "github.com/gofrs/uuid/v5" || v5spec.Package != "uuid" || v5spec.TypeName != "UUID" {
+		t.Fatalf("unexpected versioned GoTypeSpec: %+v", v5spec)
+	}
+}
+
+func TestTrailingCommentOrderInsertPosition(t *testing.T) {
+	cat := &plugin.Catalog{
+		DefaultSchema: "public",
+		Schemas: []*plugin.Schema{{
+			Name: "public",
+			Tables: []*plugin.Table{{
+				Rel: &plugin.Identifier{Schema: "public", Name: "items"},
+				Columns: []*plugin.Column{
+					{Name: "id", NotNull: true, Type: &plugin.Identifier{Name: "text"}},
+				},
+			}},
+		}},
+	}
+	q := &plugin.Query{
+		Name:     "ListItemsComment",
+		Cmd:      ":many",
+		Text:     "SELECT id FROM items WHERE $1 -- trailing comment without newline",
+		Comments: []string{" dynamic: order"},
+		Columns:  []*plugin.Column{{Name: "id", NotNull: true, Type: &plugin.Identifier{Name: "text"}}},
+		Params: []*plugin.Parameter{{
+			Number: 1,
+			Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}},
+		}},
+	}
+	opts, err := dyn.ParseOptions(&plugin.GenerateRequest{Catalog: cat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := dyn.BuildCatalogIndex(&plugin.GenerateRequest{Catalog: cat}, opts)
+	aq, err := dyn.AnalyzeQuery(q, idx, opts)
+	if err != nil {
+		t.Fatalf("AnalyzeQuery failed: %v", err)
+	}
+	// The SegOrder must appear BEFORE the trailing `-- comment` text segment.
+	ordSegIdx, cmtSegIdx := -1, -1
+	for i, seg := range aq.Segments {
+		if seg.Kind == dyn.SegOrder {
+			ordSegIdx = i
+		}
+		if seg.Kind == dyn.SegText && strings.Contains(seg.Text, "-- trailing comment") {
+			cmtSegIdx = i
+		}
+	}
+	if ordSegIdx == -1 || cmtSegIdx == -1 || ordSegIdx > cmtSegIdx {
+		t.Fatalf("expected SegOrder (%d) before trailing comment SegText (%d), segments=%+v", ordSegIdx, cmtSegIdx, aq.Segments)
 	}
 }

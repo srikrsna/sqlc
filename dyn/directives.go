@@ -7,13 +7,13 @@ import (
 
 // Directives holds parsed `-- dynamic: ...` header annotations for a single query.
 type Directives struct {
-	Select            bool
-	Order             bool
-	Update            bool
-	UpdateAll         bool
-	FilterPrefix      string
-	HasCustomPrefix   bool
-	HasAnyDirective   bool
+	Select          bool
+	Order           bool
+	Update          bool
+	UpdateAll       bool
+	FilterPrefix    string
+	HasCustomPrefix bool
+	HasAnyDirective bool
 }
 
 // ParseDirectives extracts `-- dynamic: ...` annotations from query comments.

@@ -39,6 +39,11 @@ type AnalyzedQuery struct {
 	// Static parameters remaining after excluding dynamic filter args.
 	StaticParams []StaticParam
 
+	// Final collision-free field names on <MethodName>Params.
+	SelectParamField  string
+	SetParamField     string
+	OrderByParamField string
+
 	// SQL segments for fast zero-parse runtime query assembly.
 	Segments []SQLSegment
 }
@@ -77,9 +82,17 @@ type UpdateColumn struct {
 	Type     TypeInfo
 }
 
+// FixedSetPart represents either a literal SQL snippet (ParamIndex < 0) or a
+// lazily allocated static parameter reference (ParamIndex >= 0, index into StaticParams).
+type FixedSetPart struct {
+	Text       string
+	ParamIndex int
+}
+
 type FixedSetAssignment struct {
-	Col  string // quoted SQL column identifier (matching dynSetExpr.col)
-	Expr string // full "col = expr" SQL assignment
+	Col   string         // quoted SQL column identifier (matching dynSetExpr.col)
+	Expr  string         // full "col = expr" SQL assignment when Parts is empty
+	Parts []FixedSetPart // non-empty when Expr references lazy static params
 }
 
 type ScopeTable struct {
@@ -110,13 +123,13 @@ type FilterSlot struct {
 }
 
 type StaticParam struct {
-	OrigNum  int
-	NewNum   int
-	GoName   string
-	DBName   string
-	Type     TypeInfo
-	IsSlice  bool
-	Column   *plugin.Column
+	OrigNum        int
+	NewNum         int  // 1..S for eager params; 0 for LazyInFixedSet params
+	LazyInFixedSet bool // true when param is only used inside overridable FixedSets
+	GoName         string
+	DBName         string
+	Type           TypeInfo
+	Column         *plugin.Column
 }
 
 type SegmentKind int
@@ -197,6 +210,7 @@ func AnalyzeQuery(query *plugin.Query, cat *CatalogIndex, opts *Options) (*Analy
 		cat:          cat,
 		opts:         opts,
 		paramByNum:   paramByNum,
+		rootCols:     query.GetColumns(),
 		filterPrefix: dirs.FilterPrefix,
 		slotsByNum:   map[int]*FilterSlot{},
 	}
@@ -210,6 +224,13 @@ func AnalyzeQuery(query *plugin.Query, cat *CatalogIndex, opts *Options) (*Analy
 	// this is a normal static query (e.g. a non-boolean param happened to start with "__").
 	if !dirs.Select && !dirs.Order && !dirs.Update && len(aq.FilterSlots) == 0 {
 		return nil, nil
+	}
+
+	// Reject sqlc.slice() parameters in dynamic queries rather than emitting broken SQL.
+	for _, p := range query.GetParams() {
+		if col := p.GetColumn(); col != nil && col.GetIsSqlcSlice() {
+			return nil, fmt.Errorf("query %q: sqlc.slice(%q) is not supported in dynamic queries", query.GetName(), col.GetName())
+		}
 	}
 
 	// Finalize filter slot naming.
@@ -261,6 +282,9 @@ func AnalyzeQuery(query *plugin.Query, cat *CatalogIndex, opts *Options) (*Analy
 		return nil, err
 	}
 
+	// 7. Compute final collision-free field names for <MethodName>Params once.
+	assignParamsStructFieldNames(aq)
+
 	return aq, nil
 }
 
@@ -298,28 +322,44 @@ func assignFilterSlotNames(aq *AnalyzedQuery, opts *Options) {
 		}
 	}
 
-	// If there is exactly 1 filter slot and its tables match the outermost statement (or no other primary exists),
-	// mark it primary when its stripped name is "filter" or when it's the only filter and not in a nested CTE/subquery.
 	if singleSlot && !aq.FilterSlots[0].IsPrimary {
 		slot := aq.FilterSlots[0]
-		// If stripped name isn't "filter", keep GoFieldName as e.g. Creds, GoTypeName as <Q>CredsFilter,
-		// and still allow a dedicated <Q>CredsFields (or share <Q>Fields when it's the sole scope).
 		if slot.FieldsVar == "" {
 			slot.FieldsVar = qName + slot.GoFieldName + "Fields"
 		}
 	}
 }
 
-func sameScopeTables(a, b []*ScopeTable) bool {
-	if len(a) != len(b) || len(a) == 0 {
-		return false
+func assignParamsStructFieldNames(aq *AnalyzedQuery) {
+	used := map[string]bool{}
+	for _, sp := range aq.StaticParams {
+		used[sp.GoName] = true
 	}
-	for i := range a {
-		if a[i].Alias != b[i].Alias || a[i].TableName != b[i].TableName {
-			return false
-		}
+	if aq.Directives.Select {
+		aq.SelectParamField = uniqueDynFieldName("Select", used)
 	}
-	return true
+	if aq.Directives.Update {
+		aq.SetParamField = uniqueDynFieldName("Set", used)
+	}
+	for _, slot := range aq.FilterSlots {
+		slot.GoFieldName = uniqueDynFieldName(slot.GoFieldName, used)
+	}
+	if aq.Directives.Order {
+		aq.OrderByParamField = uniqueDynFieldName("OrderBy", used)
+	}
+}
+
+func uniqueDynFieldName(base string, used map[string]bool) string {
+	if !used[base] {
+		used[base] = true
+		return base
+	}
+	name := "Dyn" + base
+	for i := 2; used[name]; i++ {
+		name = fmt.Sprintf("Dyn%s%d", base, i)
+	}
+	used[name] = true
+	return name
 }
 
 type astWalker struct {
@@ -329,6 +369,7 @@ type astWalker struct {
 	cat          *CatalogIndex
 	opts         *Options
 	paramByNum   map[int]*plugin.Parameter
+	rootCols     []*plugin.Column
 	filterPrefix string
 	slotsByNum   map[int]*FilterSlot
 	slots        []*FilterSlot
@@ -338,7 +379,7 @@ func (w *astWalker) walkRoot(stmt *pg_query.Node) ([]*ScopeTable, error) {
 	ctes := map[string]*ScopeTable{}
 	switch n := stmt.GetNode().(type) {
 	case *pg_query.Node_SelectStmt:
-		return w.walkSelectStmt(n.SelectStmt, ctes)
+		return w.walkSelectStmt(n.SelectStmt, ctes, true)
 	case *pg_query.Node_UpdateStmt:
 		return w.walkUpdateStmt(n.UpdateStmt, ctes)
 	case *pg_query.Node_DeleteStmt:
@@ -366,14 +407,14 @@ func (w *astWalker) walkWithClause(wc *pg_query.WithClause, parentCTEs map[strin
 		if wc.Recursive {
 			// For recursive CTEs, resolve base term columns first so the recursive term can reference the CTE.
 			if sel := cte.Ctequery.GetSelectStmt(); sel != nil && sel.Op != pg_query.SetOperation_SETOP_NONE && sel.Larg != nil {
-				baseTables, err := w.walkSelectStmt(sel.Larg, ctes)
+				baseTables, err := w.walkSelectStmt(sel.Larg, ctes, false)
 				if err != nil {
 					return nil, err
 				}
 				cteTbl := w.buildCTETable(cte, sel.Larg, baseTables)
 				ctes[cte.Ctename] = cteTbl
 				if sel.Rarg != nil {
-					if _, err := w.walkSelectStmt(sel.Rarg, ctes); err != nil {
+					if _, err := w.walkSelectStmt(sel.Rarg, ctes, false); err != nil {
 						return nil, err
 					}
 				}
@@ -384,8 +425,21 @@ func (w *astWalker) walkWithClause(wc *pg_query.WithClause, parentCTEs map[strin
 		if err != nil {
 			return nil, err
 		}
-		if sel := cte.Ctequery.GetSelectStmt(); sel != nil {
-			ctes[cte.Ctename] = w.buildCTETable(cte, sel, innerTables)
+		switch q := cte.Ctequery.GetNode().(type) {
+		case *pg_query.Node_SelectStmt:
+			ctes[cte.Ctename] = w.buildCTETable(cte, q.SelectStmt, innerTables)
+		case *pg_query.Node_InsertStmt:
+			if len(q.InsertStmt.ReturningList) > 0 {
+				ctes[cte.Ctename] = w.buildCTETableFromTargets(cte, q.InsertStmt.ReturningList, innerTables)
+			}
+		case *pg_query.Node_UpdateStmt:
+			if len(q.UpdateStmt.ReturningList) > 0 {
+				ctes[cte.Ctename] = w.buildCTETableFromTargets(cte, q.UpdateStmt.ReturningList, innerTables)
+			}
+		case *pg_query.Node_DeleteStmt:
+			if len(q.DeleteStmt.ReturningList) > 0 {
+				ctes[cte.Ctename] = w.buildCTETableFromTargets(cte, q.DeleteStmt.ReturningList, innerTables)
+			}
 		}
 	}
 	return ctes, nil
@@ -394,7 +448,7 @@ func (w *astWalker) walkWithClause(wc *pg_query.WithClause, parentCTEs map[strin
 func (w *astWalker) walkCTEQuery(node *pg_query.Node, ctes map[string]*ScopeTable) ([]*ScopeTable, error) {
 	switch n := node.GetNode().(type) {
 	case *pg_query.Node_SelectStmt:
-		return w.walkSelectStmt(n.SelectStmt, ctes)
+		return w.walkSelectStmt(n.SelectStmt, ctes, false)
 	case *pg_query.Node_UpdateStmt:
 		return w.walkUpdateStmt(n.UpdateStmt, ctes)
 	case *pg_query.Node_DeleteStmt:
@@ -407,12 +461,16 @@ func (w *astWalker) walkCTEQuery(node *pg_query.Node, ctes map[string]*ScopeTabl
 }
 
 func (w *astWalker) buildCTETable(cte *pg_query.CommonTableExpr, sel *pg_query.SelectStmt, fromTables []*ScopeTable) *ScopeTable {
+	if sel.Op != pg_query.SetOperation_SETOP_NONE && sel.Larg != nil {
+		sel = sel.Larg
+	}
+	return w.buildCTETableFromTargets(cte, sel.TargetList, fromTables)
+}
+
+func (w *astWalker) buildCTETableFromTargets(cte *pg_query.CommonTableExpr, targets []*pg_query.Node, fromTables []*ScopeTable) *ScopeTable {
 	tbl := &ScopeTable{
 		Alias:     cte.Ctename,
 		TableName: cte.Ctename,
-	}
-	if sel.Op != pg_query.SetOperation_SETOP_NONE && sel.Larg != nil {
-		sel = sel.Larg
 	}
 	var explicitAliases []string
 	for _, cn := range cte.Aliascolnames {
@@ -420,7 +478,7 @@ func (w *astWalker) buildCTETable(cte *pg_query.CommonTableExpr, sel *pg_query.S
 			explicitAliases = append(explicitAliases, s.Sval)
 		}
 	}
-	cols := w.resolveTargetColumns(sel.TargetList, fromTables)
+	cols := w.resolveTargetColumns(targets, fromTables)
 	for i, c := range cols {
 		name := c.DBName
 		if i < len(explicitAliases) && explicitAliases[i] != "" {
@@ -436,7 +494,7 @@ func (w *astWalker) buildCTETable(cte *pg_query.CommonTableExpr, sel *pg_query.S
 	return tbl
 }
 
-func (w *astWalker) walkSelectStmt(sel *pg_query.SelectStmt, parentCTEs map[string]*ScopeTable) ([]*ScopeTable, error) {
+func (w *astWalker) walkSelectStmt(sel *pg_query.SelectStmt, parentCTEs map[string]*ScopeTable, isRoot bool) ([]*ScopeTable, error) {
 	if sel == nil {
 		return nil, nil
 	}
@@ -445,11 +503,11 @@ func (w *astWalker) walkSelectStmt(sel *pg_query.SelectStmt, parentCTEs map[stri
 		return nil, err
 	}
 	if sel.Op != pg_query.SetOperation_SETOP_NONE {
-		leftTables, err := w.walkSelectStmt(sel.Larg, ctes)
+		leftTables, err := w.walkSelectStmt(sel.Larg, ctes, false)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := w.walkSelectStmt(sel.Rarg, ctes); err != nil {
+		if _, err := w.walkSelectStmt(sel.Rarg, ctes, false); err != nil {
 			return nil, err
 		}
 		return leftTables, nil
@@ -483,7 +541,7 @@ func (w *astWalker) walkSelectStmt(sel *pg_query.SelectStmt, parentCTEs map[stri
 
 	// Walk HAVING clause in boolean position (also exposing target list aliases/expressions!).
 	if sel.HavingClause != nil {
-		extraCols := w.resolveHavingExtras(sel.TargetList, scope)
+		extraCols := w.resolveHavingExtras(sel.TargetList, scope, isRoot)
 		if err := w.walkExpr(sel.HavingClause, scope, extraCols, ctes, true, nil); err != nil {
 			return nil, err
 		}
@@ -522,6 +580,11 @@ func (w *astWalker) walkUpdateStmt(upd *pg_query.UpdateStmt, parentCTEs map[stri
 			return nil, err
 		}
 	}
+	for _, r := range upd.ReturningList {
+		if err := w.walkExpr(r, scope, nil, ctes, false, nil); err != nil {
+			return nil, err
+		}
+	}
 	return scope, nil
 }
 
@@ -550,6 +613,11 @@ func (w *astWalker) walkDeleteStmt(del *pg_query.DeleteStmt, parentCTEs map[stri
 			return nil, err
 		}
 	}
+	for _, r := range del.ReturningList {
+		if err := w.walkExpr(r, scope, nil, ctes, false, nil); err != nil {
+			return nil, err
+		}
+	}
 	return scope, nil
 }
 
@@ -560,7 +628,7 @@ func (w *astWalker) walkInsertStmt(ins *pg_query.InsertStmt, parentCTEs map[stri
 	}
 	if ins.SelectStmt != nil {
 		if sel := ins.SelectStmt.GetSelectStmt(); sel != nil {
-			if _, err := w.walkSelectStmt(sel, ctes); err != nil {
+			if _, err := w.walkSelectStmt(sel, ctes, false); err != nil {
 				return nil, err
 			}
 		}
@@ -571,7 +639,26 @@ func (w *astWalker) walkInsertStmt(ins *pg_query.InsertStmt, parentCTEs map[stri
 			scope = append(scope, tbl)
 		}
 	}
-	return qualifyScopeTables(scope), nil
+	scope = qualifyScopeTables(scope)
+
+	if oc := ins.OnConflictClause; oc != nil {
+		for _, t := range oc.TargetList {
+			if err := w.walkExpr(t, scope, nil, ctes, false, nil); err != nil {
+				return nil, err
+			}
+		}
+		if oc.WhereClause != nil {
+			if err := w.walkExpr(oc.WhereClause, scope, nil, ctes, true, nil); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, r := range ins.ReturningList {
+		if err := w.walkExpr(r, scope, nil, ctes, false, nil); err != nil {
+			return nil, err
+		}
+	}
+	return scope, nil
 }
 
 func (w *astWalker) collectFromNode(node *pg_query.Node, ctes map[string]*ScopeTable) ([]*ScopeTable, error) {
@@ -619,7 +706,7 @@ func (w *astWalker) collectFromNode(node *pg_query.Node, ctes map[string]*ScopeT
 		if subSel == nil {
 			return nil, nil
 		}
-		innerScope, err := w.walkSelectStmt(subSel, ctes)
+		innerScope, err := w.walkSelectStmt(subSel, ctes, false)
 		if err != nil {
 			return nil, err
 		}
@@ -789,7 +876,16 @@ func (w *astWalker) resolveTargetColumns(targets []*pg_query.Node, fromTables []
 	return cols
 }
 
-func (w *astWalker) resolveHavingExtras(targets []*pg_query.Node, fromTables []*ScopeTable) []ScopeColumn {
+func (w *astWalker) resolveHavingExtras(targets []*pg_query.Node, fromTables []*ScopeTable, isRoot bool) []ScopeColumn {
+	rootColByName := map[string]*plugin.Column{}
+	if isRoot {
+		for _, c := range w.rootCols {
+			if c.GetName() != "" {
+				rootColByName[c.GetName()] = c
+			}
+		}
+	}
+
 	var extras []ScopeColumn
 	for _, item := range targets {
 		rt := item.GetResTarget()
@@ -804,7 +900,16 @@ func (w *astWalker) resolveHavingExtras(targets []*pg_query.Node, fromTables []*
 			}
 		}
 		exprSQL := w.deparseNodeOrAlias(rt.Val, rt.Name)
-		ti := w.inferExprType(rt.Val, fromTables)
+		var ti TypeInfo
+		if col, ok := rootColByName[rt.Name]; ok && col.GetType() != nil {
+			ti = w.cat.ResolveColumnType(col, w.opts)
+		}
+		if ti.FieldGoType == "" || ti.Kind == KindOther {
+			inferred := w.inferExprType(rt.Val, fromTables)
+			if ti.FieldGoType == "" || inferred.Kind != KindOther {
+				ti = inferred
+			}
+		}
 		extras = append(extras, ScopeColumn{
 			GoName:   StructName(rt.Name, w.opts),
 			DBName:   rt.Name,
@@ -861,9 +966,10 @@ func (w *astWalker) inferExprType(node *pg_query.Node, fromTables []*ScopeTable)
 			pgName := strings.Join(parts, ".")
 			isArr := len(n.TypeCast.TypeName.ArrayBounds) > 0
 			return w.cat.ResolveColumnType(&plugin.Column{
-				NotNull: true,
-				IsArray: isArr,
-				Type:    &plugin.Identifier{Name: pgName},
+				NotNull:   true,
+				IsArray:   isArr,
+				ArrayDims: int32(len(n.TypeCast.TypeName.ArrayBounds)),
+				Type:      &plugin.Identifier{Name: pgName},
 			}, w.opts)
 		}
 	case *pg_query.Node_FuncCall:
@@ -873,27 +979,69 @@ func (w *astWalker) inferExprType(node *pg_query.Node, fromTables []*ScopeTable)
 			case "count":
 				return TypeInfo{FieldGoType: "int64", BaseGoType: "int64", PGType: "int8", Kind: KindInt}
 			case "sum":
+				if len(n.FuncCall.Args) > 0 {
+					argTI := w.inferExprType(n.FuncCall.Args[0], fromTables)
+					switch argTI.Kind {
+					case KindFloat:
+						return TypeInfo{FieldGoType: "float64", BaseGoType: "float64", PGType: "float8", Kind: KindFloat}
+					case KindNumeric:
+						return w.cat.ResolveColumnType(&plugin.Column{
+							NotNull: true,
+							Type:    &plugin.Identifier{Name: "numeric"},
+						}, w.opts)
+					}
+				}
 				return TypeInfo{FieldGoType: "int64", BaseGoType: "int64", PGType: "int8", Kind: KindInt}
-			case "string_agg", "concat", "lower", "upper", "trim", "coalesce":
-				if fn == "coalesce" && len(n.FuncCall.Args) > 0 {
+			case "avg":
+				if len(n.FuncCall.Args) > 0 {
+					argTI := w.inferExprType(n.FuncCall.Args[0], fromTables)
+					if argTI.Kind == KindFloat {
+						return TypeInfo{FieldGoType: "float64", BaseGoType: "float64", PGType: "float8", Kind: KindFloat}
+					}
+				}
+				return w.cat.ResolveColumnType(&plugin.Column{
+					NotNull: true,
+					Type:    &plugin.Identifier{Name: "numeric"},
+				}, w.opts)
+			case "min", "max", "coalesce", "nullif":
+				if len(n.FuncCall.Args) > 0 {
 					return w.inferExprType(n.FuncCall.Args[0], fromTables)
 				}
+			case "string_agg", "concat", "concat_ws", "lower", "upper", "trim", "btrim", "ltrim", "rtrim":
 				return TypeInfo{FieldGoType: "string", BaseGoType: "string", PGType: "text", Kind: KindText}
-			case "bool_and", "bool_or":
+			case "bool_and", "bool_or", "every":
 				return TypeInfo{FieldGoType: "bool", BaseGoType: "bool", PGType: "bool", Kind: KindBool}
+			case "array_agg":
+				if len(n.FuncCall.Args) > 0 {
+					argTI := w.inferExprType(n.FuncCall.Args[0], fromTables)
+					if argTI.PGType != "" && !argTI.IsArray {
+						return w.cat.ResolveColumnType(&plugin.Column{
+							NotNull:   true,
+							IsArray:   true,
+							ArrayDims: 1,
+							Type:      &plugin.Identifier{Name: argTI.PGType},
+						}, w.opts)
+					}
+				}
 			}
+		}
+	case *pg_query.Node_CoalesceExpr:
+		if len(n.CoalesceExpr.Args) > 0 {
+			return w.inferExprType(n.CoalesceExpr.Args[0], fromTables)
 		}
 	case *pg_query.Node_AConst:
 		switch n.AConst.GetVal().(type) {
 		case *pg_query.A_Const_Ival:
 			return TypeInfo{FieldGoType: "int64", BaseGoType: "int64", PGType: "int8", Kind: KindInt}
+		case *pg_query.A_Const_Fval:
+			return TypeInfo{FieldGoType: "float64", BaseGoType: "float64", PGType: "float8", Kind: KindFloat}
 		case *pg_query.A_Const_Sval:
 			return TypeInfo{FieldGoType: "string", BaseGoType: "string", PGType: "text", Kind: KindText}
 		case *pg_query.A_Const_Boolval:
 			return TypeInfo{FieldGoType: "bool", BaseGoType: "bool", PGType: "bool", Kind: KindBool}
 		}
 	}
-	return TypeInfo{FieldGoType: "int64", BaseGoType: "int64", PGType: "int8", Kind: KindInt}
+	return TypeInfo{FieldGoType: "any", BaseGoType: "any", Kind: KindOther}
 }
 
 func (w *astWalker) walkExpr(node *pg_query.Node, scope []*ScopeTable, extraCols []ScopeColumn, ctes map[string]*ScopeTable, inBoolPos bool, boolCastNode *pg_query.TypeCast) error {
@@ -958,7 +1106,7 @@ func (w *astWalker) walkExpr(node *pg_query.Node, scope []*ScopeTable, extraCols
 		}
 		if n.SubLink.Subselect != nil {
 			if sel := n.SubLink.Subselect.GetSelectStmt(); sel != nil {
-				if _, err := w.walkSelectStmt(sel, ctes); err != nil {
+				if _, err := w.walkSelectStmt(sel, ctes, false); err != nil {
 					return err
 				}
 			}
@@ -1150,8 +1298,26 @@ func resolveReturnType(aq *AnalyzedQuery, cat *CatalogIndex, opts *Options, root
 
 	// Otherwise built-in sqlc generates <QueryName>Row.
 	aq.ReturnType = aq.Query.GetName() + "Row"
-	seen := map[string]int{}
-	embedIdx := map[string]int{} // tracks how many columns of an embed_table we've matched
+	usedGoNames := map[string]bool{}
+	seenBase := map[string]int{}
+	embedIdx := map[string]int{} // tracks total columns seen per embed_table (handles repeated embeds)
+
+	nextUniqueGoName := func(base string) string {
+		seenBase[base]++
+		name := base
+		if seenBase[base] > 1 || usedGoNames[name] {
+			for n := max(seenBase[base], 2); ; n++ {
+				cand := fmt.Sprintf("%s_%d", base, n)
+				if !usedGoNames[cand] {
+					name = cand
+					break
+				}
+			}
+		}
+		usedGoNames[name] = true
+		return name
+	}
+
 	for i, c := range cols {
 		ti := cat.ResolveColumnType(c, opts)
 		expr := ""
@@ -1164,35 +1330,35 @@ func resolveReturnType(aq *AnalyzedQuery, cat *CatalogIndex, opts *Options, root
 
 		if emb := c.GetEmbedTable(); emb != nil {
 			ms := cat.FindModel(emb)
-			if ms != nil {
+			if ms != nil && len(ms.Fields) > 0 {
 				embKey := emb.GetSchema() + "." + emb.GetName()
-				subIdx := embedIdx[embKey]
-				embedIdx[embKey] = subIdx + 1
-				if subIdx < len(ms.Fields) {
-					mf := ms.Fields[subIdx]
-					goName := ms.Name + mf.Name
-					aq.SelectCols = append(aq.SelectCols, SelectColumn{
-						Index:       i,
-						GoName:      goName,
-						FieldPath:   ms.Name + "." + mf.Name,
-						SQLExpr:     expr,
-						DBName:      mf.DBName,
-						SourceTable: srcTbl,
-						SourceCol:   mf.DBName,
-						Type:        ti,
-					})
-					continue
+				count := embedIdx[embKey]
+				embedIdx[embKey] = count + 1
+				subIdx := count % len(ms.Fields)
+				instance := count / len(ms.Fields)
+				mf := ms.Fields[subIdx]
+
+				embedStructField := ms.Name
+				if instance > 0 {
+					embedStructField = fmt.Sprintf("%s_%d", ms.Name, instance+1)
 				}
+				goName := nextUniqueGoName(embedStructField + mf.Name)
+				aq.SelectCols = append(aq.SelectCols, SelectColumn{
+					Index:       i,
+					GoName:      goName,
+					FieldPath:   embedStructField + "." + mf.Name,
+					SQLExpr:     expr,
+					DBName:      mf.DBName,
+					SourceTable: srcTbl,
+					SourceCol:   mf.DBName,
+					Type:        ti,
+				})
+				continue
 			}
 		}
 
 		colName := ColumnName(c, i)
-		baseField := StructName(colName, opts)
-		seen[baseField]++
-		fieldName := baseField
-		if seen[baseField] > 1 {
-			fieldName = fmt.Sprintf("%s_%d", baseField, seen[baseField])
-		}
+		fieldName := nextUniqueGoName(StructName(colName, opts))
 		aq.SelectCols = append(aq.SelectCols, SelectColumn{
 			Index:       i,
 			GoName:      fieldName,
@@ -1210,6 +1376,9 @@ func resolveReturnType(aq *AnalyzedQuery, cat *CatalogIndex, opts *Options, root
 func analyzeSelect(aq *AnalyzedQuery, rootStmt *pg_query.Node, sqlText string, tokens []*pg_query.ScanToken) (textSpan, error) {
 	if aq.ReturnKind == ReturnNone || len(aq.SelectCols) == 0 {
 		return textSpan{}, fmt.Errorf("query %q: -- dynamic: select requires a row-returning query (:one or :many)", aq.Query.GetName())
+	}
+	if sel := rootStmt.GetSelectStmt(); sel != nil && sel.Op != pg_query.SetOperation_SETOP_NONE {
+		return textSpan{}, fmt.Errorf("query %q: -- dynamic: select is not supported on UNION/INTERSECT/EXCEPT queries", aq.Query.GetName())
 	}
 
 	start, end, exprs, err := findTargetListSpan(rootStmt, sqlText, tokens)
@@ -1381,7 +1550,6 @@ func buildSegmentsAndParams(aq *AnalyzedQuery, sqlText string, tokens []*pg_quer
 		}
 	}
 
-	// Collect all static PARAM tokens outside removed spans, plus any params inside FixedSetExprs.
 	isInsideSpan := func(pos int) bool {
 		for _, sp := range spans {
 			if pos >= sp.Start && pos < sp.End {
@@ -1391,8 +1559,16 @@ func buildSegmentsAndParams(aq *AnalyzedQuery, sqlText string, tokens []*pg_quer
 		return false
 	}
 
-	// Collect unique static param numbers in ascending original parameter order.
-	usedStaticNums := map[int]bool{}
+	// Track which columns can be overridden by dynamic Set assignments at runtime.
+	overridableSetCols := make(map[string]bool, len(aq.UpdateCols))
+	for _, uc := range aq.UpdateCols {
+		overridableSetCols[uc.SQLIdent] = true
+	}
+
+	// Collect static parameter numbers used outside dynamic spans (always eager),
+	// and inside FixedSets (eager if fixed set cannot be overridden, lazy if ONLY used in overridable fixed sets).
+	eagerNums := map[int]bool{}
+	allStaticNums := map[int]bool{}
 	for _, tok := range tokens {
 		if tok.Token != pg_query.Token_PARAM {
 			continue
@@ -1402,33 +1578,37 @@ func buildSegmentsAndParams(aq *AnalyzedQuery, sqlText string, tokens []*pg_quer
 		}
 		num, err := strconv.Atoi(strings.TrimPrefix(sqlText[tok.Start:tok.End], "$"))
 		if err == nil {
-			usedStaticNums[num] = true
+			eagerNums[num] = true
+			allStaticNums[num] = true
 		}
 	}
-	// Also scan FixedSets for any static $N params.
 	for _, fs := range aq.FixedSets {
+		canOverride := overridableSetCols[fs.Col]
 		if sr, err := pg_query.Scan(fs.Expr); err == nil {
-			for _, tok := range sr.Tokens {
+			for _, tok := range filterCodeTokens(sr.Tokens) {
 				if tok.Token == pg_query.Token_PARAM {
 					if num, err := strconv.Atoi(strings.TrimPrefix(fs.Expr[tok.Start:tok.End], "$")); err == nil {
-						usedStaticNums[num] = true
+						allStaticNums[num] = true
+						if !canOverride {
+							eagerNums[num] = true
+						}
 					}
 				}
 			}
 		}
 	}
 
-	origNums := make([]int, 0, len(usedStaticNums))
-	for n := range usedStaticNums {
+	origNums := make([]int, 0, len(allStaticNums))
+	for n := range allStaticNums {
 		origNums = append(origNums, n)
 	}
 	sort.Ints(origNums)
 
 	remap := make(map[int]int, len(origNums))
+	lazyParamIdx := make(map[int]int) // origNum -> index in aq.StaticParams
 	seenGoNames := map[string]int{}
-	for i, origNum := range origNums {
-		newNum := i + 1
-		remap[origNum] = newNum
+	nextEagerNum := 1
+	for _, origNum := range origNums {
 		p := paramByNum[origNum]
 		var col *plugin.Column
 		dbName := fmt.Sprintf("dollar_%d", origNum)
@@ -1445,20 +1625,36 @@ func buildSegmentsAndParams(aq *AnalyzedQuery, sqlText string, tokens []*pg_quer
 			goName = fmt.Sprintf("%s_%d", baseGoName, seenGoNames[baseGoName])
 		}
 		ti := cat.ResolveColumnType(col, opts)
+		isLazy := !eagerNums[origNum]
+		newNum := 0
+		if !isLazy {
+			newNum = nextEagerNum
+			remap[origNum] = newNum
+			nextEagerNum++
+		} else {
+			lazyParamIdx[origNum] = len(aq.StaticParams)
+		}
 		aq.StaticParams = append(aq.StaticParams, StaticParam{
-			OrigNum: origNum,
-			NewNum:  newNum,
-			GoName:  goName,
-			DBName:  dbName,
-			Type:    ti,
-			IsSlice: col != nil && col.GetIsSqlcSlice(),
-			Column:  col,
+			OrigNum:        origNum,
+			NewNum:         newNum,
+			LazyInFixedSet: isLazy,
+			GoName:         goName,
+			DBName:         dbName,
+			Type:           ti,
+			Column:         col,
 		})
 	}
 
-	// Rewrite FixedSets with remapped static parameter numbers.
+	// Rewrite FixedSets: eager params are statically renumbered, while lazy params are split into Parts
+	// so they are only bound via nextArg() if the fixed assignment is not overridden at runtime.
 	for i, fs := range aq.FixedSets {
-		aq.FixedSets[i].Expr = remapParamsInSnippet(fs.Expr, remap)
+		parts, hasLazy := splitFixedSetSnippet(fs.Expr, remap, lazyParamIdx)
+		if hasLazy {
+			aq.FixedSets[i].Parts = parts
+			aq.FixedSets[i].Expr = ""
+		} else {
+			aq.FixedSets[i].Expr = remapParamsInSnippet(fs.Expr, remap)
+		}
 	}
 
 	// Emit segments between dynamic spans, rewriting static $N -> $newN inside static chunks.
@@ -1477,6 +1673,62 @@ func buildSegmentsAndParams(aq *AnalyzedQuery, sqlText string, tokens []*pg_quer
 	}
 
 	return nil
+}
+
+func splitFixedSetSnippet(snippet string, remap map[int]int, lazyParamIdx map[int]int) ([]FixedSetPart, bool) {
+	sr, err := pg_query.Scan(snippet)
+	if err != nil {
+		return nil, false
+	}
+	toks := filterCodeTokens(sr.Tokens)
+	hasLazy := false
+	for _, tok := range toks {
+		if tok.Token != pg_query.Token_PARAM {
+			continue
+		}
+		if origNum, err := strconv.Atoi(strings.TrimPrefix(snippet[tok.Start:tok.End], "$")); err == nil {
+			if _, ok := lazyParamIdx[origNum]; ok {
+				hasLazy = true
+				break
+			}
+		}
+	}
+	if !hasLazy {
+		return nil, false
+	}
+
+	var parts []FixedSetPart
+	var lit strings.Builder
+	cur := 0
+	flushLit := func() {
+		if lit.Len() > 0 {
+			parts = append(parts, FixedSetPart{Text: lit.String(), ParamIndex: -1})
+			lit.Reset()
+		}
+	}
+	for _, tok := range toks {
+		if tok.Token != pg_query.Token_PARAM {
+			continue
+		}
+		origNum, err := strconv.Atoi(strings.TrimPrefix(snippet[tok.Start:tok.End], "$"))
+		if err != nil {
+			continue
+		}
+		if idx, ok := lazyParamIdx[origNum]; ok {
+			lit.WriteString(snippet[cur:tok.Start])
+			flushLit()
+			parts = append(parts, FixedSetPart{ParamIndex: idx})
+			cur = int(tok.End)
+		} else if newNum, ok := remap[origNum]; ok && newNum != origNum {
+			lit.WriteString(snippet[cur:tok.Start])
+			lit.WriteByte('$')
+			lit.WriteString(strconv.Itoa(newNum))
+			cur = int(tok.End)
+		}
+	}
+	lit.WriteString(snippet[cur:])
+	flushLit()
+	return parts, true
 }
 
 func rewriteChunkParams(sqlText string, tokens []*pg_query.ScanToken, start, end int, remap map[int]int) string {
@@ -1661,11 +1913,11 @@ func findTargetListSpan(rootStmt *pg_query.Node, sql string, tokens []*pg_query.
 		depth := 0
 		for j := startTok; j < len(tokens); j++ {
 			t := tokens[j]
-			if t.Token == pg_query.Token_ASCII_40 {
+			if t.Token == pg_query.Token_ASCII_40 || t.Token == pg_query.Token_ASCII_91 {
 				depth++
 				continue
 			}
-			if t.Token == pg_query.Token_ASCII_41 {
+			if t.Token == pg_query.Token_ASCII_41 || t.Token == pg_query.Token_ASCII_93 {
 				depth--
 				continue
 			}
@@ -1682,11 +1934,11 @@ func findTargetListSpan(rootStmt *pg_query.Node, sql string, tokens []*pg_query.
 	retIdx := -1
 	for i := mainIdx; i < len(tokens); i++ {
 		t := tokens[i]
-		if t.Token == pg_query.Token_ASCII_40 {
+		if t.Token == pg_query.Token_ASCII_40 || t.Token == pg_query.Token_ASCII_91 {
 			depth++
 			continue
 		}
-		if t.Token == pg_query.Token_ASCII_41 {
+		if t.Token == pg_query.Token_ASCII_41 || t.Token == pg_query.Token_ASCII_93 {
 			depth--
 			continue
 		}
@@ -1726,11 +1978,11 @@ func findOuterOrderBySpan(sql string, tokens []*pg_query.ScanToken) (int, int, b
 	orderIdx := -1
 	for i := mainIdx; i < len(tokens); i++ {
 		t := tokens[i]
-		if t.Token == pg_query.Token_ASCII_40 {
+		if t.Token == pg_query.Token_ASCII_40 || t.Token == pg_query.Token_ASCII_91 {
 			depth++
 			continue
 		}
-		if t.Token == pg_query.Token_ASCII_41 {
+		if t.Token == pg_query.Token_ASCII_41 || t.Token == pg_query.Token_ASCII_93 {
 			depth--
 			continue
 		}
@@ -1745,11 +1997,11 @@ func findOuterOrderBySpan(sql string, tokens []*pg_query.ScanToken) (int, int, b
 	depth = 0
 	for j := orderIdx + 2; j < len(tokens); j++ {
 		t := tokens[j]
-		if t.Token == pg_query.Token_ASCII_40 {
+		if t.Token == pg_query.Token_ASCII_40 || t.Token == pg_query.Token_ASCII_91 {
 			depth++
 			continue
 		}
-		if t.Token == pg_query.Token_ASCII_41 {
+		if t.Token == pg_query.Token_ASCII_41 || t.Token == pg_query.Token_ASCII_93 {
 			depth--
 			continue
 		}
@@ -1768,17 +2020,21 @@ func findOuterOrderInsertPos(sql string, tokens []*pg_query.ScanToken) int {
 	depth := 0
 	for i := mainIdx; i < len(tokens); i++ {
 		t := tokens[i]
-		if t.Token == pg_query.Token_ASCII_40 {
+		if t.Token == pg_query.Token_ASCII_40 || t.Token == pg_query.Token_ASCII_91 {
 			depth++
 			continue
 		}
-		if t.Token == pg_query.Token_ASCII_41 {
+		if t.Token == pg_query.Token_ASCII_41 || t.Token == pg_query.Token_ASCII_93 {
 			depth--
 			continue
 		}
 		if depth == 0 && (t.Token == pg_query.Token_ASCII_59 || isOrderTerminator(sql, t)) {
 			return int(t.Start)
 		}
+	}
+	// Insert right after the last code token so any trailing `-- comment` cannot swallow ORDER BY.
+	if len(tokens) > 0 {
+		return int(tokens[len(tokens)-1].End)
 	}
 	return len(sql)
 }
@@ -1800,11 +2056,11 @@ func findUpdateSetSpan(sql string, tokens []*pg_query.ScanToken) (int, int, []st
 	setIdx := -1
 	for i := mainIdx; i < len(tokens); i++ {
 		t := tokens[i]
-		if t.Token == pg_query.Token_ASCII_40 {
+		if t.Token == pg_query.Token_ASCII_40 || t.Token == pg_query.Token_ASCII_91 {
 			depth++
 			continue
 		}
-		if t.Token == pg_query.Token_ASCII_41 {
+		if t.Token == pg_query.Token_ASCII_41 || t.Token == pg_query.Token_ASCII_93 {
 			depth--
 			continue
 		}
@@ -1820,11 +2076,11 @@ func findUpdateSetSpan(sql string, tokens []*pg_query.ScanToken) (int, int, []st
 	depth = 0
 	for j := setIdx + 1; j < len(tokens); j++ {
 		t := tokens[j]
-		if t.Token == pg_query.Token_ASCII_40 {
+		if t.Token == pg_query.Token_ASCII_40 || t.Token == pg_query.Token_ASCII_91 {
 			depth++
 			continue
 		}
-		if t.Token == pg_query.Token_ASCII_41 {
+		if t.Token == pg_query.Token_ASCII_41 || t.Token == pg_query.Token_ASCII_93 {
 			depth--
 			continue
 		}
@@ -1862,9 +2118,9 @@ func splitSpanByComma(sql string, spanTokens []*pg_query.ScanToken) (int, int, [
 	itemStart := start
 	depth := 0
 	for _, tok := range spanTokens {
-		if tok.Token == pg_query.Token_ASCII_40 {
+		if tok.Token == pg_query.Token_ASCII_40 || tok.Token == pg_query.Token_ASCII_91 {
 			depth++
-		} else if tok.Token == pg_query.Token_ASCII_41 {
+		} else if tok.Token == pg_query.Token_ASCII_41 || tok.Token == pg_query.Token_ASCII_93 {
 			depth--
 		} else if depth == 0 && tok.Token == pg_query.Token_ASCII_44 {
 			items = append(items, strings.TrimSpace(sql[itemStart:tok.Start]))
@@ -1943,25 +2199,21 @@ func lookupScopeColumn(tables []*ScopeTable, tblName, colName string) (ScopeColu
 
 var simplePGIdentRe = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 
-var pgReservedKeywords = map[string]bool{
-	"all": true, "analyse": true, "analyze": true, "and": true, "any": true, "array": true,
-	"as": true, "asc": true, "asymmetric": true, "both": true, "case": true, "cast": true,
-	"check": true, "collate": true, "column": true, "constraint": true, "create": true,
-	"current_catalog": true, "current_date": true, "current_role": true, "current_time": true,
-	"current_timestamp": true, "current_user": true, "default": true, "deferrable": true,
-	"desc": true, "distinct": true, "do": true, "else": true, "end": true, "except": true,
-	"false": true, "fetch": true, "for": true, "foreign": true, "from": true, "grant": true,
-	"group": true, "having": true, "in": true, "initially": true, "intersect": true, "into": true,
-	"lateral": true, "leading": true, "limit": true, "localtime": true, "localtimestamp": true,
-	"not": true, "null": true, "offset": true, "on": true, "only": true, "or": true, "order": true,
-	"placing": true, "primary": true, "references": true, "returning": true, "select": true,
-	"session_user": true, "some": true, "symmetric": true, "table": true, "then": true, "to": true,
-	"trailing": true, "true": true, "union": true, "unique": true, "user": true, "using": true,
-	"variadic": true, "when": true, "where": true, "window": true, "with": true,
+func isPGReservedIdent(ident string) bool {
+	sr, err := pg_query.Scan(ident)
+	if err != nil || len(sr.Tokens) != 1 {
+		return true
+	}
+	switch sr.Tokens[0].KeywordKind {
+	case pg_query.KeywordKind_RESERVED_KEYWORD, pg_query.KeywordKind_TYPE_FUNC_NAME_KEYWORD:
+		return true
+	default:
+		return false
+	}
 }
 
 func quotePGIdent(ident string) string {
-	if !simplePGIdentRe.MatchString(ident) || pgReservedKeywords[ident] {
+	if !simplePGIdentRe.MatchString(ident) || isPGReservedIdent(ident) {
 		return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
 	}
 	return ident

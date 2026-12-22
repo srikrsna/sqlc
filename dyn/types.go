@@ -24,6 +24,7 @@ const (
 	KindBool
 	KindTime
 	KindJSON
+	KindJSONB
 	KindBytes
 	KindUUID
 	KindEnum
@@ -32,16 +33,18 @@ const (
 
 // TypeInfo captures Go & PostgreSQL type metadata for a column or parameter.
 type TypeInfo struct {
-	FieldGoType  string // Go type as stored in sqlc structs/params (e.g. sql.NullTime, []string, string)
-	BaseGoType   string // Unwrapped Go value type for filters/setters (e.g. time.Time, string)
-	ElemGoType   string // Element Go type for arrays (e.g. string for []string)
-	ElemPGType   string // Element PG type name for array SQL casts (e.g. text, int8)
-	PGType       string // Normalized PG type name (e.g. text, int8, timestamptz, jsonb)
-	Kind         ColumnKind
-	Nullable     bool
-	IsArray      bool
-	NeedsPQArray bool
-	Imports      []string // Required Go import paths for FieldGoType / BaseGoType / ElemGoType
+	FieldGoType   string // Go type as stored in sqlc structs/params (e.g. sql.NullTime, []string, string)
+	BaseGoType    string // Unwrapped Go value type for filters/setters (e.g. time.Time, string)
+	ElemGoType    string // Element Go type for 1D arrays (e.g. string for []string)
+	ElemPGType    string // Element PG type name for array SQL casts (e.g. text, int8)
+	PGType        string // Normalized PG type name (e.g. text, int8, timestamptz, jsonb)
+	Kind          ColumnKind
+	Nullable      bool
+	IsArray       bool
+	ArrayDims     int // Array dimensions (1 for T[], 2 for T[][], etc.)
+	NeedsPQArray  bool
+	Imports       []string          // Required Go import paths for FieldGoType / BaseGoType / ElemGoType
+	ImportAliases map[string]string // Optional import path -> local package alias (for custom overrides)
 }
 
 // ModelStruct mirrors sqlc's generated table struct so dynamic queries reuse the exact same Go type.
@@ -145,17 +148,27 @@ func BuildCatalogIndex(req *plugin.GenerateRequest, opts *Options) *CatalogIndex
 }
 
 func (idx *CatalogIndex) FindTable(schema, name string) *plugin.Table {
-	if schema == "" {
-		schema = idx.DefaultSchema
+	explicitSchema := schema != ""
+	lookupSchema := schema
+	if lookupSchema == "" {
+		lookupSchema = idx.DefaultSchema
 	}
-	if m, ok := idx.Tables[schema]; ok {
+	if m, ok := idx.Tables[lookupSchema]; ok {
 		if t, ok := m[name]; ok {
 			return t
 		}
 	}
-	// Fallback: search all schemas if schema wasn't matched.
-	for _, m := range idx.Tables {
-		if t, ok := m[name]; ok {
+	// Only fall back across schemas when no explicit schema was specified.
+	if explicitSchema {
+		return nil
+	}
+	schemas := make([]string, 0, len(idx.Tables))
+	for s := range idx.Tables {
+		schemas = append(schemas, s)
+	}
+	sort.Strings(schemas)
+	for _, s := range schemas {
+		if t, ok := idx.Tables[s][name]; ok {
 			return t
 		}
 	}
@@ -211,29 +224,68 @@ func (idx *CatalogIndex) ResolveColumnType(col *plugin.Column, opts *Options) Ty
 		return TypeInfo{FieldGoType: "any", BaseGoType: "any", Kind: KindOther}
 	}
 
+	rawPGType := sdk.DataType(col.GetType())
+	normPG := normalizePGType(rawPGType)
+
 	// Check explicit overrides first.
-	if ov, ok := matchOverride(col, opts); ok {
+	if ov, ok := matchOverride(col, idx.DefaultSchema, opts); ok {
 		goTyp := formatOverrideGoType(ov.GoType)
 		baseTyp := strings.TrimPrefix(goTyp, "*")
 		var imports []string
+		var aliases map[string]string
 		if ov.GoType.ImportPath != "" {
 			imports = append(imports, ov.GoType.ImportPath)
+			if ov.GoType.Package != "" && ov.GoType.Package != defaultPackageName(ov.GoType.ImportPath) {
+				aliases = map[string]string{ov.GoType.ImportPath: ov.GoType.Package}
+			}
 		}
-		kind := classifyPGType(sdk.DataType(col.GetType()), col.GetIsArray())
+		isArr := col.GetIsArray()
+		dims := int(col.GetArrayDims())
+		if isArr && dims <= 0 {
+			dims = 1
+		}
+		needsPQ := isArr && !opts.isPGX() && goTyp != "[]byte"
+		if needsPQ {
+			imports = append(imports, "github.com/lib/pq")
+		}
+		if isArr {
+			elemGo := ""
+			if dims == 1 && strings.HasPrefix(baseTyp, "[]") {
+				elemGo = strings.TrimPrefix(baseTyp, "[]")
+			}
+			kind := KindOther
+			if dims == 1 && elemGo != "" {
+				kind = KindArray
+			}
+			return TypeInfo{
+				FieldGoType:   goTyp,
+				BaseGoType:    baseTyp,
+				ElemGoType:    elemGo,
+				ElemPGType:    normPG,
+				PGType:        normPG + "[]",
+				Kind:          kind,
+				Nullable:      false,
+				IsArray:       true,
+				ArrayDims:     dims,
+				NeedsPQArray:  needsPQ,
+				Imports:       dedupeStrings(imports),
+				ImportAliases: aliases,
+			}
+		}
+		kind := classifyPGType(rawPGType, false)
 		return TypeInfo{
-			FieldGoType:  goTyp,
-			BaseGoType:   baseTyp,
-			PGType:       normalizePGType(sdk.DataType(col.GetType())),
-			Kind:         kind,
-			Nullable:     !col.GetNotNull() && !col.GetIsArray(),
-			IsArray:      col.GetIsArray(),
-			NeedsPQArray: col.GetIsArray() && !opts.isPGX() && goTyp != "[]byte",
-			Imports:      imports,
+			FieldGoType:   goTyp,
+			BaseGoType:    baseTyp,
+			PGType:        normPG,
+			Kind:          kind,
+			Nullable:      !col.GetNotNull(),
+			IsArray:       false,
+			NeedsPQArray:  false,
+			Imports:       dedupeStrings(imports),
+			ImportAliases: aliases,
 		}
 	}
 
-	rawPGType := sdk.DataType(col.GetType())
-	normPG := normalizePGType(rawPGType)
 	isArray := col.GetIsArray()
 	notNull := col.GetNotNull() || isArray
 
@@ -245,22 +297,35 @@ func (idx *CatalogIndex) ResolveColumnType(col *plugin.Column, opts *Options) Ty
 		if dims <= 0 {
 			dims = 1
 		}
+		elemGo := baseGo
+		elemImps := baseImps
+		// In pgx/v5, sqlc uses []pgtype.Date / []pgtype.Timestamp / []pgtype.Timestamptz for temporal arrays.
+		if opts.isPGX() && (nullGo == "pgtype.Date" || nullGo == "pgtype.Timestamp" || nullGo == "pgtype.Timestamptz") {
+			elemGo = nullGo
+			elemImps = nullImps
+		}
 		prefix := strings.Repeat("[]", dims)
-		fieldGo := prefix + baseGo
-		imps := append([]string{}, baseImps...)
+		fieldGo := prefix + elemGo
+		imps := append([]string{}, elemImps...)
 		needsPQ := !opts.isPGX() && fieldGo != "[]byte"
 		if needsPQ {
 			imps = append(imps, "github.com/lib/pq")
 		}
+		arrKind := KindArray
+		if dims > 1 {
+			// Multi-dimensional arrays do not support 1D ARRAY[$1] / @> element operators.
+			arrKind = KindOther
+		}
 		return TypeInfo{
 			FieldGoType:  fieldGo,
 			BaseGoType:   fieldGo,
-			ElemGoType:   baseGo,
+			ElemGoType:   elemGo,
 			ElemPGType:   normPG,
 			PGType:       normPG + "[]",
-			Kind:         KindArray,
+			Kind:         arrKind,
 			Nullable:     false,
 			IsArray:      true,
+			ArrayDims:    dims,
 			NeedsPQArray: needsPQ,
 			Imports:      dedupeStrings(imps),
 		}
@@ -271,7 +336,7 @@ func (idx *CatalogIndex) ResolveColumnType(col *plugin.Column, opts *Options) Ty
 		fieldImps := baseImps
 		// In pgx/v5, sqlc uses pgtype.Date/Timestamp/Timestamptz even for NOT NULL columns,
 		// while time.Time is accepted directly as a bind parameter for operators/setters.
-		if opts.isPGXV5() && (nullGo == "pgtype.Date" || nullGo == "pgtype.Timestamp" || nullGo == "pgtype.Timestamptz") {
+		if opts.isPGX() && (nullGo == "pgtype.Date" || nullGo == "pgtype.Timestamp" || nullGo == "pgtype.Timestamptz") {
 			fieldGo = nullGo
 			fieldImps = append(append([]string{}, baseImps...), nullImps...)
 		}
@@ -297,8 +362,7 @@ func (idx *CatalogIndex) ResolveColumnType(col *plugin.Column, opts *Options) Ty
 
 func (idx *CatalogIndex) resolveScalarType(col *plugin.Column, rawPGType, normPG string, opts *Options) (baseGo, nullGo string, kind ColumnKind, baseImps, nullImps []string) {
 	emitPtr := opts.emitPointersForNull()
-	pgx5 := opts.isPGXV5()
-	pgx4 := opts.isPGXV4()
+	pgx5 := opts.isPGX()
 
 	switch rawPGType {
 	case "serial", "serial4", "pg_catalog.serial4", "integer", "int", "int4", "pg_catalog.int4":
@@ -373,21 +437,14 @@ func (idx *CatalogIndex) resolveScalarType(col *plugin.Column, rawPGType, normPG
 
 	case "numeric", "pg_catalog.numeric", "money":
 		kind = KindNumeric
-		if opts.isPGX() {
+		if pgx5 {
 			baseGo = "pgtype.Numeric"
 			nullGo = "pgtype.Numeric"
 			baseImps = []string{"github.com/jackc/pgx/v5/pgtype"}
-			if pgx4 {
-				baseImps = []string{"github.com/jackc/pgtype"}
-			}
 		} else {
 			baseGo = "string"
-			if emitPtr {
-				nullGo = "*string"
-			} else {
-				nullGo = "sql.NullString"
-				nullImps = []string{"database/sql"}
-			}
+			nullGo = "sql.NullString"
+			nullImps = []string{"database/sql"}
 		}
 
 	case "boolean", "bool", "pg_catalog.bool":
@@ -404,22 +461,24 @@ func (idx *CatalogIndex) resolveScalarType(col *plugin.Column, rawPGType, normPG
 			nullImps = []string{"database/sql"}
 		}
 
-	case "json", "pg_catalog.json", "jsonb", "pg_catalog.jsonb":
+	case "json", "pg_catalog.json":
 		kind = KindJSON
-		switch {
-		case pgx5:
+		if pgx5 {
 			baseGo = "[]byte"
 			nullGo = "[]byte"
-		case pgx4:
-			if strings.Contains(rawPGType, "jsonb") {
-				baseGo = "pgtype.JSONB"
-				nullGo = "pgtype.JSONB"
-			} else {
-				baseGo = "pgtype.JSON"
-				nullGo = "pgtype.JSON"
-			}
-			baseImps = []string{"github.com/jackc/pgtype"}
-		default:
+		} else {
+			baseGo = "json.RawMessage"
+			nullGo = "pqtype.NullRawMessage"
+			baseImps = []string{"encoding/json"}
+			nullImps = []string{"github.com/sqlc-dev/pqtype"}
+		}
+
+	case "jsonb", "pg_catalog.jsonb":
+		kind = KindJSONB
+		if pgx5 {
+			baseGo = "[]byte"
+			nullGo = "[]byte"
+		} else {
 			baseGo = "json.RawMessage"
 			nullGo = "pqtype.NullRawMessage"
 			baseImps = []string{"encoding/json"}
@@ -438,8 +497,6 @@ func (idx *CatalogIndex) resolveScalarType(col *plugin.Column, rawPGType, normPG
 		if pgx5 {
 			nullGo = "pgtype.Date"
 			nullImps = []string{"github.com/jackc/pgx/v5/pgtype"}
-		} else if emitPtr {
-			nullGo = "*time.Time"
 		} else {
 			nullGo = "sql.NullTime"
 			nullImps = []string{"database/sql"}
@@ -454,21 +511,20 @@ func (idx *CatalogIndex) resolveScalarType(col *plugin.Column, rawPGType, normPG
 		} else {
 			baseGo = "time.Time"
 			baseImps = []string{"time"}
-			if emitPtr {
-				nullGo = "*time.Time"
-			} else {
-				nullGo = "sql.NullTime"
-				nullImps = []string{"database/sql"}
-			}
+			nullGo = "sql.NullTime"
+			nullImps = []string{"database/sql"}
 		}
 
 	case "pg_catalog.timetz", "timetz":
-		kind = KindTime
-		baseGo = "time.Time"
-		baseImps = []string{"time"}
-		if emitPtr {
-			nullGo = "*time.Time"
+		if pgx5 {
+			// Matches sqlc's pgx/v5 mapping for timetz.
+			kind = KindOther
+			baseGo = "interface{}"
+			nullGo = "interface{}"
 		} else {
+			kind = KindTime
+			baseGo = "time.Time"
+			baseImps = []string{"time"}
 			nullGo = "sql.NullTime"
 			nullImps = []string{"database/sql"}
 		}
@@ -480,8 +536,6 @@ func (idx *CatalogIndex) resolveScalarType(col *plugin.Column, rawPGType, normPG
 		if pgx5 {
 			nullGo = "pgtype.Timestamp"
 			nullImps = []string{"github.com/jackc/pgx/v5/pgtype"}
-		} else if emitPtr {
-			nullGo = "*time.Time"
 		} else {
 			nullGo = "sql.NullTime"
 			nullImps = []string{"database/sql"}
@@ -494,8 +548,6 @@ func (idx *CatalogIndex) resolveScalarType(col *plugin.Column, rawPGType, normPG
 		if pgx5 {
 			nullGo = "pgtype.Timestamptz"
 			nullImps = []string{"github.com/jackc/pgx/v5/pgtype"}
-		} else if emitPtr {
-			nullGo = "*time.Time"
 		} else {
 			nullGo = "sql.NullTime"
 			nullImps = []string{"database/sql"}
@@ -523,12 +575,8 @@ func (idx *CatalogIndex) resolveScalarType(col *plugin.Column, rawPGType, normPG
 			baseImps = []string{"github.com/jackc/pgx/v5/pgtype"}
 		} else {
 			baseGo = "uuid.UUID"
+			nullGo = "uuid.NullUUID"
 			baseImps = []string{"github.com/google/uuid"}
-			if emitPtr {
-				nullGo = "*uuid.UUID"
-			} else {
-				nullGo = "uuid.NullUUID"
-			}
 		}
 
 	case "interval", "pg_catalog.interval":
@@ -539,12 +587,8 @@ func (idx *CatalogIndex) resolveScalarType(col *plugin.Column, rawPGType, normPG
 			baseImps = []string{"github.com/jackc/pgx/v5/pgtype"}
 		} else {
 			baseGo = "int64"
-			if emitPtr {
-				nullGo = "*int64"
-			} else {
-				nullGo = "sql.NullInt64"
-				nullImps = []string{"database/sql"}
-			}
+			nullGo = "sql.NullInt64"
+			nullImps = []string{"database/sql"}
 		}
 
 	default:
@@ -586,11 +630,17 @@ func (idx *CatalogIndex) matchEnum(id *plugin.Identifier, opts *Options) (string
 	return "", false
 }
 
-func matchOverride(col *plugin.Column, opts *Options) (Override, bool) {
-	colType := sdk.DataType(col.GetType())
-	colNullable := !col.GetNotNull() && !col.GetIsArray()
-	for _, ov := range opts.Overrides {
-		if ov.Column != "" && col.GetTable() != nil {
+func matchOverride(col *plugin.Column, defaultSchema string, opts *Options) (Override, bool) {
+	// Prefer specific column overrides over general db_type overrides.
+	if col.GetTable() != nil {
+		colSchema := col.GetTable().GetSchema()
+		if colSchema == "" {
+			colSchema = defaultSchema
+		}
+		for _, ov := range opts.Overrides {
+			if ov.Column == "" {
+				continue
+			}
 			parts := strings.Split(ov.Column, ".")
 			switch len(parts) {
 			case 2:
@@ -598,11 +648,16 @@ func matchOverride(col *plugin.Column, opts *Options) (Override, bool) {
 					return ov, true
 				}
 			case 3:
-				if parts[0] == col.GetTable().GetSchema() && parts[1] == col.GetTable().GetName() && parts[2] == col.GetName() {
+				if parts[0] == colSchema && parts[1] == col.GetTable().GetName() && parts[2] == col.GetName() {
 					return ov, true
 				}
 			}
 		}
+	}
+
+	colType := sdk.DataType(col.GetType())
+	colNullable := !col.GetNotNull() && !col.GetIsArray()
+	for _, ov := range opts.Overrides {
 		if ov.DBType != "" && (ov.DBType == colType || normalizePGType(ov.DBType) == normalizePGType(colType)) {
 			if ov.Nullable == colNullable {
 				return ov, true
@@ -617,6 +672,15 @@ func formatOverrideGoType(g GoTypeSpec) string {
 	if g.Package != "" {
 		typ = g.Package + "." + typ
 	}
+	if g.pointerOuter {
+		if g.Slice {
+			typ = "[]" + typ
+		}
+		if g.Pointer {
+			typ = "*" + typ
+		}
+		return typ
+	}
 	if g.Pointer {
 		typ = "*" + typ
 	}
@@ -629,7 +693,7 @@ func formatOverrideGoType(g GoTypeSpec) string {
 func normalizePGType(t string) string {
 	t = strings.TrimPrefix(t, "pg_catalog.")
 	switch t {
-	case "int", "int4", "serial", "serial4":
+	case "integer", "int", "int4", "serial", "serial4":
 		return "int4"
 	case "bigint", "int8", "bigserial", "serial8":
 		return "int8"
@@ -669,8 +733,10 @@ func classifyPGType(raw string, isArray bool) ColumnKind {
 		return KindBool
 	case "date", "time", "timetz", "timestamp", "timestamptz":
 		return KindTime
-	case "json", "jsonb":
+	case "json":
 		return KindJSON
+	case "jsonb":
+		return KindJSONB
 	case "bytea":
 		return KindBytes
 	case "uuid":

@@ -2,6 +2,8 @@ package dyn_test
 
 import (
 	"context"
+	"go/parser"
+	"go/token"
 	"strings"
 	"testing"
 
@@ -29,9 +31,12 @@ func richCatalog() *plugin.Catalog {
 							{Name: "parent", NotNull: true, IsArray: true, ArrayDims: 1, Table: &plugin.Identifier{Schema: "public", Name: "accounts"}, Type: &plugin.Identifier{Name: "text"}},
 							{Name: "org_name", NotNull: true, Table: &plugin.Identifier{Schema: "public", Name: "accounts"}, Type: &plugin.Identifier{Name: "text"}},
 							{Name: "user", NotNull: true, Table: &plugin.Identifier{Schema: "public", Name: "accounts"}, Type: &plugin.Identifier{Name: "text"}}, // reserved PG keyword
+							{Name: "left", NotNull: true, Table: &plugin.Identifier{Schema: "public", Name: "accounts"}, Type: &plugin.Identifier{Name: "text"}}, // TYPE_FUNC_NAME_KEYWORD
+							{Name: "true", NotNull: true, Table: &plugin.Identifier{Schema: "public", Name: "accounts"}, Type: &plugin.Identifier{Name: "bool"}}, // collides with True() method
 							{Name: "status", NotNull: true, Table: &plugin.Identifier{Schema: "public", Name: "accounts"}, Type: &plugin.Identifier{Schema: "public", Name: "status_kind"}},
 							{Name: "address", NotNull: false, Table: &plugin.Identifier{Schema: "public", Name: "accounts"}, Type: &plugin.Identifier{Name: "jsonb"}},
 							{Name: "score", NotNull: false, Table: &plugin.Identifier{Schema: "public", Name: "accounts"}, Type: &plugin.Identifier{Name: "int8"}},
+							{Name: "matrix", NotNull: true, IsArray: true, ArrayDims: 2, Table: &plugin.Identifier{Schema: "public", Name: "accounts"}, Type: &plugin.Identifier{Name: "text"}},
 							{Name: "updated_at", NotNull: true, Table: &plugin.Identifier{Schema: "public", Name: "accounts"}, Type: &plugin.Identifier{Name: "timestamptz"}},
 						},
 					},
@@ -96,13 +101,13 @@ func TestInProcessGenerateComprehensive(t *testing.T) {
 	roleTable := &plugin.Identifier{Schema: "public", Name: "roles"}
 
 	queries := []*plugin.Query{
-		// 1. Model struct reuse + SELECT * + dynamic select, order, filter, CAST($N AS bool)
+		// 1. Model struct reuse + dynamic select, order, filter, CAST($N AS bool), reserved keywords & True() collision
 		{
 			Name:     "ListAccountsModel",
 			Cmd:      ":many",
 			Filename: "accounts.sql",
 			Comments: []string{" dynamic: select, order"},
-			Text: `SELECT id, parent, org_name, "user", status, address, score, updated_at
+			Text: `SELECT id, parent, org_name, "user", "left", "true", status, address, score, matrix, updated_at
 FROM accounts
 WHERE CAST($1 AS bool)
 LIMIT $2`,
@@ -112,21 +117,21 @@ LIMIT $2`,
 				{Number: 2, Column: &plugin.Column{Name: "limit", NotNull: true, IsNamedParam: true, Type: &plugin.Identifier{Name: "int4"}}},
 			},
 		},
-		// 2. Scalar :one + SELECT DISTINCT + dynamic select + filter
+		// 2. Scalar :one + SELECT DISTINCT + dynamic select + filter + SQL literal "time.x" (must NOT import time!)
 		{
-			Name:     "GetDistinctOrgName",
+			Name:     "GetDistinctPreset",
 			Cmd:      ":one",
-			Filename: "accounts.sql",
+			Filename: "literal_import.sql",
 			Comments: []string{" dynamic: select"},
-			Text:     `SELECT DISTINCT org_name FROM accounts WHERE $1 LIMIT 1`,
+			Text:     `SELECT DISTINCT preset FROM roles WHERE preset <> 'time.fake' AND $1 LIMIT 1`,
 			Columns: []*plugin.Column{
-				{Name: "org_name", NotNull: true, Table: accTable, Type: &plugin.Identifier{Name: "text"}},
+				{Name: "preset", NotNull: true, Table: roleTable, Type: &plugin.Identifier{Name: "text"}},
 			},
 			Params: []*plugin.Parameter{
 				{Number: 1, Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
 			},
 		},
-		// 3. SELECT DISTINCT ON + LEFT JOIN + RIGHT JOIN + FULL JOIN + sqlc.embed
+		// 3. SELECT DISTINCT ON + LEFT JOIN + JOIN filter + WHERE filter
 		{
 			Name:     "ListRolesJoined",
 			Cmd:      ":many",
@@ -148,14 +153,18 @@ ORDER BY a.org_name ASC`,
 				{Number: 2, Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
 			},
 		},
-		// 4. Embedded table columns in SELECT
+		// 4. Repeated sqlc.embed of the same table
 		{
-			Name:     "ListRolesEmbedded",
+			Name:     "ListRolesDoubleEmbedded",
 			Cmd:      ":many",
 			Filename: "roles.sql",
 			Comments: []string{" dynamic: select"},
-			Text:     `SELECT r.id, r.account_id, r.preset, r.accepted FROM roles r WHERE $1`,
+			Text:     `SELECT r1.id, r1.account_id, r1.preset, r1.accepted, r2.id, r2.account_id, r2.preset, r2.accepted FROM roles r1 JOIN roles r2 ON r1.account_id = r2.account_id WHERE $1`,
 			Columns: []*plugin.Column{
+				{Name: "id", NotNull: true, Table: roleTable, EmbedTable: roleTable, Type: &plugin.Identifier{Name: "text"}},
+				{Name: "account_id", NotNull: true, Table: roleTable, EmbedTable: roleTable, Type: &plugin.Identifier{Name: "text"}},
+				{Name: "preset", NotNull: true, Table: roleTable, EmbedTable: roleTable, Type: &plugin.Identifier{Name: "text"}},
+				{Name: "accepted", NotNull: true, Table: roleTable, EmbedTable: roleTable, Type: &plugin.Identifier{Name: "bool"}},
 				{Name: "id", NotNull: true, Table: roleTable, EmbedTable: roleTable, Type: &plugin.Identifier{Name: "text"}},
 				{Name: "account_id", NotNull: true, Table: roleTable, EmbedTable: roleTable, Type: &plugin.Identifier{Name: "text"}},
 				{Name: "preset", NotNull: true, Table: roleTable, EmbedTable: roleTable, Type: &plugin.Identifier{Name: "text"}},
@@ -165,7 +174,7 @@ ORDER BY a.org_name ASC`,
 				{Number: 1, Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
 			},
 		},
-		// 5. Recursive CTE + EXISTS subquery + RangeSubselect + HAVING aggregate inference
+		// 5. Recursive CTE + EXISTS subquery + RangeSubselect + HAVING aggregate inference (including max/array_agg)
 		{
 			Name:     "RecursiveAndSubquery",
 			Cmd:      ":many",
@@ -182,7 +191,8 @@ SELECT sub.org_name,
        string_agg(sub.id, ',') AS ids,
        bool_and(true) AS flag,
        coalesce(sub.org_name, 'x') AS label,
-       'lit'::text AS tag
+       'lit'::text AS tag,
+       array_agg(sub.id) AS id_list
 FROM (SELECT id, org_name FROM tree WHERE $2) sub
 WHERE EXISTS (SELECT 1 FROM roles r WHERE r.account_id = sub.id AND $3)
 GROUP BY sub.org_name
@@ -195,6 +205,7 @@ HAVING $4`,
 				{Name: "flag", NotNull: true, Type: &plugin.Identifier{Name: "bool"}},
 				{Name: "label", NotNull: true, Type: &plugin.Identifier{Name: "text"}},
 				{Name: "tag", NotNull: true, Type: &plugin.Identifier{Name: "text"}},
+				{Name: "id_list", NotNull: true, IsArray: true, ArrayDims: 1, Type: &plugin.Identifier{Name: "text"}},
 			},
 			Params: []*plugin.Parameter{
 				{Number: 1, Column: &plugin.Column{Name: "__base", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
@@ -203,14 +214,33 @@ HAVING $4`,
 				{Number: 4, Column: &plugin.Column{Name: "__agg", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
 			},
 		},
-		// 6. UPDATE with fixed static param + dynamic SET + FROM + RETURNING + dynamic select
+		// 6. Data-modifying CTE (UPDATE ... RETURNING ...) queried by outer SELECT with filter
 		{
-			Name:     "UpdateAccountWithFixedParam",
+			Name:     "DataModifyingCTE",
+			Cmd:      ":many",
+			Filename: "cte.sql",
+			Text: `WITH updated AS (
+  UPDATE accounts SET org_name = $1 WHERE id = $2 RETURNING id, org_name
+)
+SELECT id, org_name FROM updated WHERE $3`,
+			Columns: []*plugin.Column{
+				{Name: "id", NotNull: true, Type: &plugin.Identifier{Name: "text"}},
+				{Name: "org_name", NotNull: true, Type: &plugin.Identifier{Name: "text"}},
+			},
+			Params: []*plugin.Parameter{
+				{Number: 1, Column: &plugin.Column{Name: "org_name", NotNull: true, IsNamedParam: true, Type: &plugin.Identifier{Name: "text"}}},
+				{Number: 2, Column: &plugin.Column{Name: "id", NotNull: true, IsNamedParam: true, Type: &plugin.Identifier{Name: "text"}}},
+				{Number: 3, Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
+			},
+		},
+		// 7. UPDATE with update(*) + overridable fixed static param (lazy allocation) + ARRAY literal in SET
+		{
+			Name:     "UpdateAccountWithOverridableFixedParam",
 			Cmd:      ":one",
 			Filename: "mutations.sql",
-			Comments: []string{" dynamic: update, select"},
+			Comments: []string{" dynamic: update(*), select"},
 			Text: `UPDATE accounts
-SET updated_at = $1, org_name = org_name, score = score, address = address, parent = parent
+SET updated_at = $1, parent = ARRAY['a', 'b'], org_name = org_name
 FROM roles r
 WHERE accounts.id = r.account_id AND accounts.id = $2 AND $3
 RETURNING accounts.id, accounts.org_name`,
@@ -224,7 +254,7 @@ RETURNING accounts.id, accounts.org_name`,
 				{Number: 3, Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
 			},
 		},
-		// 7. DELETE ... USING with :execresult + repeated filter param
+		// 8. DELETE ... USING with :execresult + repeated filter param
 		{
 			Name:     "DeleteAccountsExecResult",
 			Cmd:      ":execresult",
@@ -234,7 +264,7 @@ RETURNING accounts.id, accounts.org_name`,
 				{Number: 1, Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
 			},
 		},
-		// 8. DELETE :exec with CASE/COALESCE/NULLTEST/BOOLEANTEST expressions
+		// 9. DELETE :exec with CASE/COALESCE/NULLTEST/BOOLEANTEST expressions
 		{
 			Name:     "DeleteWithCaseExpr",
 			Cmd:      ":exec",
@@ -251,13 +281,13 @@ WHERE (CASE WHEN $1 THEN true ELSE false END)
 				{Number: 3, Column: &plugin.Column{Name: "parent", NotNull: true, IsArray: true, ArrayDims: 1, IsNamedParam: true, Type: &plugin.Identifier{Name: "text"}}},
 			},
 		},
-		// 9. INSERT ... RETURNING with -- dynamic: select
+		// 10. INSERT ... ON CONFLICT DO UPDATE WHERE $__filter RETURNING ... with -- dynamic: select
 		{
-			Name:     "InsertAccountReturning",
+			Name:     "UpsertAccountReturning",
 			Cmd:      ":one",
 			Filename: "mutations.sql",
 			Comments: []string{" dynamic: select"},
-			Text:     `INSERT INTO accounts (id, org_name) VALUES ($1, $2) RETURNING id, org_name`,
+			Text:     `INSERT INTO accounts (id, org_name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET org_name = EXCLUDED.org_name WHERE $3 RETURNING id, org_name`,
 			Columns: []*plugin.Column{
 				{Name: "id", NotNull: true, Table: accTable, Type: &plugin.Identifier{Name: "text"}},
 				{Name: "org_name", NotNull: true, Table: accTable, Type: &plugin.Identifier{Name: "text"}},
@@ -265,9 +295,10 @@ WHERE (CASE WHEN $1 THEN true ELSE false END)
 			Params: []*plugin.Parameter{
 				{Number: 1, Column: &plugin.Column{Name: "id", NotNull: true, IsNamedParam: true, Type: &plugin.Identifier{Name: "text"}}},
 				{Number: 2, Column: &plugin.Column{Name: "org_name", NotNull: true, IsNamedParam: true, Type: &plugin.Identifier{Name: "text"}}},
+				{Number: 3, Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
 			},
 		},
-		// 10. Audit non-default schema + RIGHT JOIN + FULL JOIN + :execrows
+		// 11. Audit non-default schema + plain json column (must get dynPlainJSONOps) + RIGHT/FULL JOIN + FOR UPDATE
 		{
 			Name:     "SelectAuditEvents",
 			Cmd:      ":many",
@@ -288,21 +319,22 @@ FOR UPDATE NOWAIT`,
 				{Number: 1, Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
 			},
 		},
-		// 11. Parameter name colliding with "Select" / "OrderBy" / "Filter"
+		// 12. Parameter collision: static "select", filter "__order_by", AND -- dynamic: select, order + ARRAY['x', 'y'] + trailing comment
 		{
 			Name:     "ParamCollisionQuery",
 			Cmd:      ":many",
 			Filename: "edge.sql",
 			Comments: []string{" dynamic: select, order"},
-			Text:     `SELECT id, org_name FROM accounts WHERE org_name = $1 AND "user" = $2 AND $3`,
+			Text: `SELECT id, ARRAY['x', 'y'] AS tags
+FROM accounts
+WHERE org_name = $1 AND $2 -- trailing comment`,
 			Columns: []*plugin.Column{
 				{Name: "id", NotNull: true, Table: accTable, Type: &plugin.Identifier{Name: "text"}},
-				{Name: "org_name", NotNull: true, Table: accTable, Type: &plugin.Identifier{Name: "text"}},
+				{Name: "tags", NotNull: true, IsArray: true, ArrayDims: 1, Type: &plugin.Identifier{Name: "text"}},
 			},
 			Params: []*plugin.Parameter{
 				{Number: 1, Column: &plugin.Column{Name: "select", NotNull: true, IsNamedParam: true, Type: &plugin.Identifier{Name: "text"}}},
-				{Number: 2, Column: &plugin.Column{Name: "order_by", NotNull: true, IsNamedParam: true, Type: &plugin.Identifier{Name: "text"}}},
-				{Number: 3, Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
+				{Number: 2, Column: &plugin.Column{Name: "__order_by", IsNamedParam: true, Type: &plugin.Identifier{Name: "any"}}},
 			},
 		},
 	}
@@ -327,8 +359,9 @@ FOR UPDATE NOWAIT`,
 				"emit_exact_table_names":true,
 				"wrap_errors":true,
 				"overrides":[
-					{"column":"accounts.org_name","nullable":false,"go_type":"string"},
-					{"column":"public.roles.preset","nullable":false,"go_type":{"type":"string"}},
+					{"column":"accounts.org_name","nullable":false,"go_type":"github.com/gofrs/uuid/v5.UUID"},
+					{"column":"accounts.parent","nullable":false,"go_type":"[]string"},
+					{"column":"public.roles.preset","nullable":false,"go_type":{"import":"example.com/custompkg","package":"cp","type":"Preset"}},
 					{"db_type":"json","nullable":true,"go_type":{"import":"encoding/json","type":"RawMessage"}}
 				]
 			}`,
@@ -341,12 +374,9 @@ FOR UPDATE NOWAIT`,
 				"emit_pointers_for_null_types":true,
 				"emit_pointers_for_null_enum_types":true,
 				"emit_empty_slices":true,
+				"emit_params_struct_pointers":true,
 				"wrap_errors":true
 			}`,
-		},
-		{
-			name: "pgx_v4",
-			opts: `{"package":"db","sql_package":"pgx/v4"}`,
 		},
 	}
 
@@ -366,41 +396,100 @@ FOR UPDATE NOWAIT`,
 			}
 
 			fileMap := map[string]string{}
+			fset := token.NewFileSet()
 			for _, f := range resp.Files {
-				fileMap[f.Name] = string(f.Contents)
+				src := string(f.Contents)
+				fileMap[f.Name] = src
+				if _, err := parser.ParseFile(fset, f.Name, src, parser.AllErrors); err != nil {
+					t.Fatalf("generated file %s failed Go parse: %v\n%s", f.Name, err, src)
+				}
 			}
 
-			// Verify helpers file exists and formatted cleanly.
-			if _, ok := fileMap["dyn_helpers.sql.go"]; !ok {
-				t.Fatal("missing dyn_helpers.sql.go")
+			// Verify no dyn_helpers.sql.go is emitted (runtime lives in github.com/srikrsna/sqlc).
+			if _, ok := fileMap["dyn_helpers.sql.go"]; ok {
+				t.Fatal("unexpected dyn_helpers.sql.go; generated files should import github.com/srikrsna/sqlc")
 			}
 
-			// Verify accounts_dyn.sql.go reuses Account model struct (unless emit_exact_table_names changes it to Accounts).
+			// Verify literal_import_dyn.sql.go does NOT import "time" just because SQL contains 'time.fake'.
+			litFile := fileMap["literal_import_dyn.sql.go"]
+			if strings.Contains(litFile, `"time"`) {
+				t.Errorf("SQL literal 'time.fake' falsely triggered unused time import:\n%s", litFile)
+			}
+
+			// Verify accounts_dyn.sql.go behavior.
 			accFile := fileMap["accounts_dyn.sql.go"]
 			if variant.name == "stdlib_default" {
 				if !strings.Contains(accFile, "func (q *Queries) ListAccountsModelDyn(ctx context.Context, arg ListAccountsModelDynParams) ([]Account, error)") {
 					t.Errorf("expected Account model struct reuse in accounts_dyn.sql.go:\n%s", accFile)
 				}
-				if !strings.Contains(accFile, `"\"user\""`) {
-					t.Errorf("expected quoted reserved keyword \"user\" in accounts_dyn.sql.go")
+				if !strings.Contains(accFile, `"\"user\""`) || !strings.Contains(accFile, `"\"left\""`) {
+					t.Errorf("expected quoted PG reserved keywords \"user\" and \"left\" in accounts_dyn.sql.go")
+				}
+				if !strings.Contains(accFile, "TrueCol ") {
+					t.Errorf("expected True column renamed to TrueCol to avoid colliding with True() method:\n%s", accFile)
+				}
+				if !strings.Contains(accFile, "sqlc.ArrayEqOps[listAccountsModelScope, [][]string]") {
+					t.Errorf("expected 2D array to use sqlc.ArrayEqOps:\n%s", accFile)
+				}
+			}
+			if variant.name == "stdlib_all_flags" {
+				if !strings.Contains(accFile, `"github.com/gofrs/uuid/v5"`) {
+					t.Errorf("expected versioned import github.com/gofrs/uuid/v5 to be kept:\n%s", accFile)
+				}
+				if !strings.Contains(accFile, "sqlc.OrderedOps[listAccountsModelScope, uuid.UUID]") {
+					t.Errorf("expected overridden text column to use sqlc.OrderedOps[..., uuid.UUID]:\n%s", accFile)
 				}
 			}
 
-			// Verify param collision handling in edge_dyn.sql.go.
+			// Verify edge_dyn.sql.go: __order_by slot claims OrderBy, so dynamic ORDER BY field becomes DynOrderBy in BOTH struct and builder!
 			edgeFile := fileMap["edge_dyn.sql.go"]
-			if !strings.Contains(edgeFile, "DynSelect") || !strings.Contains(edgeFile, "DynOrderBy") {
-				t.Errorf("expected DynSelect/DynOrderBy collision avoidance in edge_dyn.sql.go:\n%s", edgeFile)
+			collapsed := strings.Join(strings.Fields(edgeFile), " ")
+			if !strings.Contains(collapsed, "DynSelect []ParamCollisionQueryColumn") ||
+				!strings.Contains(collapsed, "OrderBy ParamCollisionQueryOrderByFilter") ||
+				!strings.Contains(collapsed, "DynOrderBy []ParamCollisionQueryOrder") ||
+				!strings.Contains(edgeFile, "sqlc.AssembleOrder(arg.DynOrderBy,") {
+				t.Errorf("expected consistent DynSelect/OrderBy/DynOrderBy handling in edge_dyn.sql.go:\n%s", edgeFile)
 			}
 
-			// Verify LEFT JOIN marked right-side accounts nullable so IsNull/IsNotNull exist on f.A.ID.
+			// Verify audit_dyn.sql.go uses sqlc.PlainJSONOps (NOT sqlc.JSONOps) for plain json column.
+			auditFile := fileMap["audit_dyn.sql.go"]
+			if !strings.Contains(auditFile, "sqlc.PlainJSONOps[selectAuditEventsScope]") {
+				t.Errorf("expected plain json column to use sqlc.PlainJSONOps in audit_dyn.sql.go:\n%s", auditFile)
+			}
+
+			// Verify roles_dyn.sql.go: LEFT JOIN nullable + repeated sqlc.embed + custom package alias import.
 			rolesFile := fileMap["roles_dyn.sql.go"]
-			if !strings.Contains(rolesFile, "dynNullOps[ListRolesJoinedFilter]") {
-				t.Errorf("expected LEFT JOIN right table to get dynNullOps in roles_dyn.sql.go:\n%s", rolesFile)
+			if !strings.Contains(rolesFile, "sqlc.NullOps[listRolesJoinedFilterScope]") {
+				t.Errorf("expected LEFT JOIN right table to get sqlc.NullOps in roles_dyn.sql.go:\n%s", rolesFile)
+			}
+			if !strings.Contains(rolesFile, "&i.Role.Preset") && !strings.Contains(rolesFile, "&i.Roles.Preset") {
+				t.Errorf("expected first embedded field scan path in roles_dyn.sql.go:\n%s", rolesFile)
+			}
+			if !strings.Contains(rolesFile, "&i.Role_2.Preset") && !strings.Contains(rolesFile, "&i.Roles_2.Preset") {
+				t.Errorf("expected second embedded field scan path (_2) in roles_dyn.sql.go:\n%s", rolesFile)
+			}
+			if variant.name == "stdlib_all_flags" && !strings.Contains(rolesFile, `cp "example.com/custompkg"`) {
+				t.Errorf("expected custom package alias import in roles_dyn.sql.go:\n%s", rolesFile)
 			}
 
-			// Verify embedded field scan path in roles_dyn.sql.go.
-			if !strings.Contains(rolesFile, "&i.Role.Preset") && !strings.Contains(rolesFile, "&i.Roles.Preset") {
-				t.Errorf("expected embedded field scan path in roles_dyn.sql.go:\n%s", rolesFile)
+			// Verify cte_dyn.sql.go: data-modifying CTE registered columns for filter.
+			cteFile := fileMap["cte_dyn.sql.go"]
+			if !strings.Contains(cteFile, "DataModifyingCTEFields") || !strings.Contains(cteFile, "OrgName") {
+				t.Errorf("expected data-modifying CTE columns in cte_dyn.sql.go:\n%s", cteFile)
+			}
+
+			// Verify mutations_dyn.sql.go: lazy fixed set closure + nil-safe pointer params + wrap_errors.
+			mutFile := fileMap["mutations_dyn.sql.go"]
+			if !strings.Contains(mutFile, "Build: func(nextArg func(any) string) string") {
+				t.Errorf("expected lazy fixed set closure for overridable fixed param in mutations_dyn.sql.go:\n%s", mutFile)
+			}
+			if variant.name == "stdlib_all_flags" || variant.name == "pgx_v5_pointers" {
+				if !strings.Contains(mutFile, "if arg != nil {\n\t\tp = *arg\n\t}") {
+					t.Errorf("expected nil-safe params pointer unpack in mutations_dyn.sql.go:\n%s", mutFile)
+				}
+				if !strings.Contains(mutFile, `fmt.Errorf("query DeleteWithCaseExprDyn: %w", err)`) {
+					t.Errorf("expected wrap_errors on :exec method in mutations_dyn.sql.go:\n%s", mutFile)
+				}
 			}
 		})
 	}
