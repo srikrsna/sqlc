@@ -280,8 +280,8 @@ func slotScopeTag(qName string, slot *FilterSlot) string {
 
 func writeAnalyzedQuery(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options) error {
 	qName := aq.Query.GetName()
-	methodName := qName + opts.MethodSuffix
-	paramsType := methodName + "Params"
+	methodName := qName
+	paramsType := qName + "Params"
 	qScope := mainScopeTag(qName)
 
 	hasPrimaryFilter := false
@@ -345,7 +345,16 @@ func writeAnalyzedQuery(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options) error
 		}
 	}
 
-	// 3. Emit <MethodName>Params struct using pre-resolved collision-free field names.
+	// 3. Emit <QueryName>Row struct when the query does not reuse a table model from models.go.
+	if aq.ReturnKind == ReturnStruct && !aq.ReturnIsModel && len(aq.RowFields) > 0 {
+		fmt.Fprintf(b, "type %s struct {\n", aq.ReturnType)
+		for _, rf := range aq.RowFields {
+			fmt.Fprintf(b, "\t%s %s\n", rf.Name, rf.Type)
+		}
+		b.WriteString("}\n\n")
+	}
+
+	// 4. Emit <QueryName>Params struct using pre-resolved collision-free field names.
 	fmt.Fprintf(b, "type %s struct {\n", paramsType)
 	for _, sp := range aq.StaticParams {
 		fmt.Fprintf(b, "\t%s %s\n", sp.GoName, sp.Type.FieldGoType)

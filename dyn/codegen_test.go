@@ -416,11 +416,14 @@ WHERE org_name = $1 AND $2 -- trailing comment`,
 				t.Errorf("SQL literal 'time.fake' falsely triggered unused time import:\n%s", litFile)
 			}
 
-			// Verify accounts_dyn.sql.go behavior.
+			// Verify accounts_dyn.sql.go behavior: reuses Account model (does NOT re-emit Account struct) and has no Dyn suffix.
 			accFile := fileMap["accounts_dyn.sql.go"]
 			if variant.name == "stdlib_default" {
-				if !strings.Contains(accFile, "func (q *Queries) ListAccountsModelDyn(ctx context.Context, arg ListAccountsModelDynParams) ([]Account, error)") {
-					t.Errorf("expected Account model struct reuse in accounts_dyn.sql.go:\n%s", accFile)
+				if !strings.Contains(accFile, "func (q *Queries) ListAccountsModel(ctx context.Context, arg ListAccountsModelParams) ([]Account, error)") {
+					t.Errorf("expected Account model struct reuse without Dyn suffix in accounts_dyn.sql.go:\n%s", accFile)
+				}
+				if strings.Contains(accFile, "type Account struct") {
+					t.Errorf("should not re-emit table model struct Account in accounts_dyn.sql.go:\n%s", accFile)
 				}
 				if !strings.Contains(accFile, `"\"user\""`) || !strings.Contains(accFile, `"\"left\""`) {
 					t.Errorf("expected quoted PG reserved keywords \"user\" and \"left\" in accounts_dyn.sql.go")
@@ -457,8 +460,19 @@ WHERE org_name = $1 AND $2 -- trailing comment`,
 				t.Errorf("expected plain json column to use sqlc.PlainJSONOps in audit_dyn.sql.go:\n%s", auditFile)
 			}
 
-			// Verify roles_dyn.sql.go: LEFT JOIN nullable + repeated sqlc.embed + custom package alias import.
+			// Verify roles_dyn.sql.go: LEFT JOIN nullable + custom Row structs emitted + repeated sqlc.embed + custom package alias import.
 			rolesFile := fileMap["roles_dyn.sql.go"]
+			if !strings.Contains(rolesFile, "type ListRolesJoinedRow struct") {
+				t.Errorf("expected ListRolesJoinedRow struct emitted in roles_dyn.sql.go:\n%s", rolesFile)
+			}
+			if !strings.Contains(rolesFile, "type ListRolesDoubleEmbeddedRow struct") {
+				t.Errorf("expected ListRolesDoubleEmbeddedRow struct emitted in roles_dyn.sql.go:\n%s", rolesFile)
+			}
+			rolesCollapsed := strings.Join(strings.Fields(rolesFile), " ")
+			if (!strings.Contains(rolesCollapsed, "Role Role") || !strings.Contains(rolesCollapsed, "Role_2 Role")) &&
+				(!strings.Contains(rolesCollapsed, "Roles Roles") || !strings.Contains(rolesCollapsed, "Roles_2 Roles")) {
+				t.Errorf("expected embedded Role / Role_2 fields on ListRolesDoubleEmbeddedRow:\n%s", rolesFile)
+			}
 			if !strings.Contains(rolesFile, "sqlc.NullOps[listRolesJoinedFilterScope]") {
 				t.Errorf("expected LEFT JOIN right table to get sqlc.NullOps in roles_dyn.sql.go:\n%s", rolesFile)
 			}
@@ -487,7 +501,7 @@ WHERE org_name = $1 AND $2 -- trailing comment`,
 				if !strings.Contains(mutFile, "if arg != nil {\n\t\tp = *arg\n\t}") {
 					t.Errorf("expected nil-safe params pointer unpack in mutations_dyn.sql.go:\n%s", mutFile)
 				}
-				if !strings.Contains(mutFile, `fmt.Errorf("query DeleteWithCaseExprDyn: %w", err)`) {
+				if !strings.Contains(mutFile, `fmt.Errorf("query DeleteWithCaseExpr: %w", err)`) {
 					t.Errorf("expected wrap_errors on :exec method in mutations_dyn.sql.go:\n%s", mutFile)
 				}
 			}

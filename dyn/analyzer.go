@@ -19,7 +19,9 @@ type AnalyzedQuery struct {
 	// Return type matching sqlc's built-in Go generator.
 	ReturnKind       ReturnKind
 	ReturnType       string // e.g. "Credential", "ListCredentialsRow", "string"
+	ReturnIsModel    bool   // true when ReturnType reuses a table model struct from models.go
 	ReturnIsPointer  bool
+	RowFields        []RowField // fields to emit for custom <QueryName>Row structs (when !ReturnIsModel)
 	SelectCols       []SelectColumn
 	DefaultSelectSQL string
 
@@ -55,6 +57,11 @@ const (
 	ReturnScalar
 	ReturnStruct
 )
+
+type RowField struct {
+	Name string
+	Type string
+}
 
 type SelectColumn struct {
 	Index       int
@@ -1271,6 +1278,7 @@ func resolveReturnType(aq *AnalyzedQuery, cat *CatalogIndex, opts *Options, root
 	// Check if built-in sqlc reuses a model struct.
 	if ms := cat.MatchModelStruct(cols, opts); ms != nil {
 		aq.ReturnType = ms.Name
+		aq.ReturnIsModel = true
 		for i, f := range ms.Fields {
 			expr := ""
 			if i < len(targetExprs) {
@@ -1342,6 +1350,12 @@ func resolveReturnType(aq *AnalyzedQuery, cat *CatalogIndex, opts *Options, root
 				if instance > 0 {
 					embedStructField = fmt.Sprintf("%s_%d", ms.Name, instance+1)
 				}
+				if subIdx == 0 {
+					aq.RowFields = append(aq.RowFields, RowField{
+						Name: embedStructField,
+						Type: ms.Name,
+					})
+				}
 				goName := nextUniqueGoName(embedStructField + mf.Name)
 				aq.SelectCols = append(aq.SelectCols, SelectColumn{
 					Index:       i,
@@ -1359,6 +1373,10 @@ func resolveReturnType(aq *AnalyzedQuery, cat *CatalogIndex, opts *Options, root
 
 		colName := ColumnName(c, i)
 		fieldName := nextUniqueGoName(StructName(colName, opts))
+		aq.RowFields = append(aq.RowFields, RowField{
+			Name: fieldName,
+			Type: ti.FieldGoType,
+		})
 		aq.SelectCols = append(aq.SelectCols, SelectColumn{
 			Index:       i,
 			GoName:      fieldName,

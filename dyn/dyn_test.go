@@ -103,7 +103,7 @@ func TestParseDirectives(t *testing.T) {
 
 func TestParseOptions(t *testing.T) {
 	globalOpts := `{"sql_package":"pgx/v5","emit_pointers_for_null_types":true,"inflection_exclude_table_names":["campus"],"overrides":[{"db_type":"uuid","nullable":false,"go_type":"github.com/google/uuid.UUID"}]}`
-	pluginOpts := `{"package":"mydb","method_suffix":"Dynamic","filter_prefix":"_q_","inflection_exclude_table_names":["status"],"rename":{"org_id":"OrgID"},"overrides":[{"column":"users.meta","nullable":true,"go_type":{"import":"encoding/json","type":"RawMessage","pointer":true}}]}`
+	pluginOpts := `{"package":"mydb","filter_prefix":"_q_","inflection_exclude_table_names":["status"],"rename":{"org_id":"OrgID"},"overrides":[{"column":"users.meta","nullable":true,"go_type":{"import":"encoding/json","type":"RawMessage","pointer":true}}]}`
 
 	req := &plugin.GenerateRequest{
 		GlobalOptions: []byte(globalOpts),
@@ -113,7 +113,7 @@ func TestParseOptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseOptions failed: %v", err)
 	}
-	if opts.Package != "mydb" || opts.SQLPackage != "pgx/v5" || opts.MethodSuffix != "Dynamic" || opts.FilterPrefix != "_q_" {
+	if opts.Package != "mydb" || opts.SQLPackage != "pgx/v5" || opts.FilterPrefix != "_q_" {
 		t.Fatalf("unexpected opts: %+v", opts)
 	}
 	if !opts.EmitPointersForNullTypes {
@@ -137,7 +137,7 @@ func TestParseOptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseOptions default failed: %v", err)
 	}
-	if opts2.Package != "sqlc" || opts2.MethodSuffix != "Dyn" || opts2.FilterPrefix != "__" {
+	if opts2.Package != "sqlc" || opts2.FilterPrefix != "__" {
 		t.Fatalf("unexpected default opts: %+v", opts2)
 	}
 
@@ -565,10 +565,12 @@ CREATE TABLE credentials (
 );
 `
 
-	queriesSQL := `
+	staticQueriesSQL := `
 -- name: GetAccountStatic :one
 SELECT * FROM accounts WHERE id = $1;
+`
 
+	dynQueriesSQL := `
 -- name: ListAccountsFull :many
 -- dynamic: select, order
 SELECT id, parent, org_name, email, status, address, legacy_meta, entitlements, last_verify_time, audit_times, update_time
@@ -676,19 +678,28 @@ WHERE sqlc.arg('__filter');
 		extraPluginYAML = "          emit_pointers_for_null_types: true\n          emit_params_struct_pointers: true\n          emit_result_struct_pointers: true\n          emit_methods_with_db_argument: true\n          emit_empty_slices: true\n          wrap_errors: true\n"
 	}
 
-	sqlcYAML := "version: \"2\"\nplugins:\n  - name: dyn\n    process:\n      cmd: " + pluginBin + "\nsql:\n  - engine: postgresql\n    schema: schema.sql\n    queries: queries.sql\n    gen:\n      go:\n        package: " + pkgName + "\n        out: db\n        sql_package: " + sqlPackage + "\n" + extraFlagsYAML
+	sqlcYAML := "version: \"2\"\nplugins:\n  - name: dyn\n    process:\n      cmd: " + pluginBin + "\nsql:\n  - engine: postgresql\n    schema: schema.sql\n    queries: static\n    gen:\n      go:\n        package: " + pkgName + "\n        out: db\n        sql_package: " + sqlPackage + "\n" + extraFlagsYAML
 	if !isPGX {
 		sqlcYAML += "        emit_prepared_queries: true\n"
 	}
-	sqlcYAML += "    codegen:\n      - out: db\n        plugin: dyn\n        options:\n          package: " + pkgName + "\n          sql_package: " + sqlPackage + "\n" + extraPluginYAML
+	sqlcYAML += "  - engine: postgresql\n    schema: schema.sql\n    queries: dynamic\n    codegen:\n      - out: db\n        plugin: dyn\n        options:\n          package: " + pkgName + "\n          sql_package: " + sqlPackage + "\n" + extraPluginYAML
 
+	if err := os.MkdirAll(filepath.Join(projDir, "static"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(projDir, "dynamic"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(projDir, "go.mod"), []byte(goModContent), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(projDir, "schema.sql"), []byte(schemaSQL), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(projDir, "queries.sql"), []byte(queriesSQL), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(projDir, "static", "queries.sql"), []byte(staticQueriesSQL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "dynamic", "queries.sql"), []byte(dynQueriesSQL), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(projDir, "sqlc.yaml"), []byte(sqlcYAML), 0o644); err != nil {
@@ -813,38 +824,38 @@ func TestRuntimeExecutionAndAllFlags(t *testing.T) {
 	db := &fakePGXDB{rows: [][]any{{"c1", "alice@example.com"}}}
 
 	// Nil params pointer must NOT panic and must fail closed to FALSE.
-	n, err := q.DeleteCredentialsDyn(context.Background(), db, nil)
+	n, err := q.DeleteCredentials(context.Background(), db, nil)
 	if err != nil || n != 3 || !strings.Contains(db.lastSQL, "WHERE FALSE") {
-		t.Fatalf("nil params DeleteCredentialsDyn: n=%d err=%v sql=%s", n, err, db.lastSQL)
+		t.Fatalf("nil params DeleteCredentials: n=%d err=%v sql=%s", n, err, db.lastSQL)
 	}
 
 	// WrapErrors wraps Exec error.
 	db.execErr = errors.New("boom")
-	if _, err := q.DeleteCredentialsDyn(context.Background(), db, nil); err == nil || !strings.Contains(err.Error(), "query DeleteCredentialsDyn:") {
+	if _, err := q.DeleteCredentials(context.Background(), db, nil); err == nil || !strings.Contains(err.Error(), "query DeleteCredentials:") {
 		t.Fatalf("expected wrapped error, got %v", err)
 	}
 	db.execErr = nil
 
 	// Runtime :many partial select + scan into []*ListCredentialsRow.
 	f := ListCredentialsFields
-	rows, err := q.ListCredentialsDyn(context.Background(), db, &ListCredentialsDynParams{
+	rows, err := q.ListCredentials(context.Background(), db, &ListCredentialsParams{
 		Published: true,
 		Limit:     5,
 		Select:    []ListCredentialsColumn{f.ID.Col(), f.RecipientEmail.Col()},
 		Filter:    f.True(),
 	})
 	if err != nil || len(rows) != 1 || rows[0].ID != "c1" || rows[0].RecipientEmail != "alice@example.com" {
-		t.Fatalf("unexpected ListCredentialsDyn result: rows=%#v err=%v", rows, err)
+		t.Fatalf("unexpected ListCredentials result: rows=%#v err=%v", rows, err)
 	}
 
 	// Runtime single-col generic helper (:many and :one).
 	db.rows = [][]any{{"alice@example.com"}}
-	emails, err := ListCredentialsCol(context.Background(), q, db, &ListCredentialsDynParams{Published: true, Limit: 5, Filter: f.True()}, f.RecipientEmail)
+	emails, err := ListCredentialsCol(context.Background(), q, db, &ListCredentialsParams{Published: true, Limit: 5, Filter: f.True()}, f.RecipientEmail)
 	if err != nil || len(emails) != 1 || emails[0] != "alice@example.com" {
 		t.Fatalf("unexpected ListCredentialsCol result: %#v err=%v", emails, err)
 	}
 	db.rows = [][]any{{[]string{"p1", "p2"}}}
-	parent, err := GetCredentialOneCol(context.Background(), q, db, &GetCredentialOneDynParams{Filter: GetCredentialOneFields.True()}, GetCredentialOneFields.Parent)
+	parent, err := GetCredentialOneCol(context.Background(), q, db, &GetCredentialOneParams{Filter: GetCredentialOneFields.True()}, GetCredentialOneFields.Parent)
 	if err != nil || len(parent) != 2 || parent[0] != "p1" {
 		t.Fatalf("unexpected GetCredentialOneCol result: %#v err=%v", parent, err)
 	}
@@ -912,17 +923,17 @@ func TestRuntimeExecution(t *testing.T) {
 	db := &fakePGXDB{rows: [][]any{{"c1", "bob@example.com"}}}
 	q := New(db)
 	f := ListCredentialsFields
-	rows, err := q.ListCredentialsDyn(context.Background(), ListCredentialsDynParams{
+	rows, err := q.ListCredentials(context.Background(), ListCredentialsParams{
 		Published: true,
 		Limit:     5,
 		Select:    []ListCredentialsColumn{f.ID.Col(), f.RecipientEmail.Col()},
 		Filter:    f.True(),
 	})
 	if err != nil || len(rows) != 1 || rows[0].ID != "c1" || rows[0].RecipientEmail != "bob@example.com" {
-		t.Fatalf("unexpected ListCredentialsDyn: %#v err=%v", rows, err)
+		t.Fatalf("unexpected ListCredentials: %#v err=%v", rows, err)
 	}
-	// Verify ListAccountsFullDyn reuses Account model struct (including []pgtype.Timestamptz).
-	var _ func(context.Context, ListAccountsFullDynParams) ([]Account, error) = q.ListAccountsFullDyn
+	// Verify ListAccountsFull reuses Account model struct (including []pgtype.Timestamptz).
+	var _ func(context.Context, ListAccountsFullParams) ([]Account, error) = q.ListAccountsFull
 	var _ []pgtype.Timestamptz = Account{}.AuditTimes
 }
 `
@@ -947,12 +958,12 @@ func (f *fakeStdDB) QueryRowContext(ctx context.Context, query string, args ...a
 func TestRuntimeExecution(t *testing.T) {
 	db := &fakeStdDB{}
 	q := New(db)
-	n, err := q.DeleteCredentialsDyn(context.Background(), DeleteCredentialsDynParams{})
+	n, err := q.DeleteCredentials(context.Background(), DeleteCredentialsParams{})
 	if err != nil || n != 4 || !strings.Contains(db.lastSQL, "WHERE FALSE") {
-		t.Fatalf("unexpected DeleteCredentialsDyn: n=%d err=%v sql=%s", n, err, db.lastSQL)
+		t.Fatalf("unexpected DeleteCredentials: n=%d err=%v sql=%s", n, err, db.lastSQL)
 	}
-	// Verify ListAccountsFullDyn reuses Account model struct.
-	var _ func(context.Context, ListAccountsFullDynParams) ([]Account, error) = q.ListAccountsFullDyn
+	// Verify ListAccountsFull reuses Account model struct.
+	var _ func(context.Context, ListAccountsFullParams) ([]Account, error) = q.ListAccountsFull
 }
 `
 	}
@@ -961,10 +972,10 @@ func TestRuntimeExecution(t *testing.T) {
 	if !allFlags {
 		colChecks = `
 	// 9. Compile-time verification of generic single-column helpers (type inference check!).
-	var _ func(context.Context, *Queries, ListCredentialsDynParams) ([]string, error) = func(ctx context.Context, q *Queries, p ListCredentialsDynParams) ([]string, error) {
+	var _ func(context.Context, *Queries, ListCredentialsParams) ([]string, error) = func(ctx context.Context, q *Queries, p ListCredentialsParams) ([]string, error) {
 		return ListCredentialsCol(ctx, q, p, ListCredentialsFields.RecipientEmail)
 	}
-	var _ func(context.Context, *Queries, GetCredentialOneDynParams) ([]string, error) = func(ctx context.Context, q *Queries, p GetCredentialOneDynParams) ([]string, error) {
+	var _ func(context.Context, *Queries, GetCredentialOneParams) ([]string, error) = func(ctx context.Context, q *Queries, p GetCredentialOneParams) ([]string, error) {
 		return GetCredentialOneCol(ctx, q, p, GetCredentialOneFields.Parent)
 	}
 `
@@ -992,7 +1003,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 
 	// 1. Fail-closed default: empty Filter emits FALSE, and static params are compacted ($1, $2).
 	{
-		qStr, args, selCols, err := buildListCredentialsDynSQL(ListCredentialsDynParams{
+		qStr, args, selCols, err := buildListCredentialsSQL(ListCredentialsParams{
 			Published: true,
 			Limit:     25,
 		}, nil)
@@ -1016,7 +1027,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 	// 2. Full dynamic SELECT + complex Filter + custom OrderBy + LIKE escaping + array + JSONB + nullable.
 	{
 		f := ListCredentialsFields
-		qStr, args, selCols, err := buildListCredentialsDynSQL(ListCredentialsDynParams{
+		qStr, args, selCols, err := buildListCredentialsSQL(ListCredentialsParams{
 			Published: true,
 			Limit:     10,
 			Select:    []ListCredentialsColumn{f.ID.Col(), f.RecipientEmail.Col(), f.Parent.Col()},
@@ -1070,7 +1081,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 	// 2b. Plain json column (json_extract_path_text) + trailing comment ORDER BY placement + non-nil empty array Eq([]string{}).
 	{
 		f := ListAccountsFullFields
-		qStr, args, _, err := buildListAccountsFullDynSQL(ListAccountsFullDynParams{
+		qStr, args, _, err := buildListAccountsFullSQL(ListAccountsFullParams{
 			Filter: f.And(
 				f.LegacyMeta.PathEq("v1", "schema"),
 				f.Parent.Eq([]string{}),
@@ -1105,7 +1116,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 	// 3. Joined multi-table query: grouped fields f.C / f.A + top-level aliased SELECT col.
 	{
 		f := ListCredentialsWithAccountFields
-		qStr, args, _, err := buildListCredentialsWithAccountDynSQL(ListCredentialsWithAccountDynParams{
+		qStr, args, _, err := buildListCredentialsWithAccountSQL(ListCredentialsWithAccountParams{
 			Limit:  5,
 			Select: []ListCredentialsWithAccountColumn{f.C.ID.Col(), f.AccountOrgName.Col(), f.A.Status.Col()},
 			Filter: f.And(
@@ -1133,7 +1144,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		cf := ListRecipientStatsCredsFields
 		af := ListRecipientStatsAggFields
 		sf := ListRecipientStatsFields
-		qStr, args, _, err := buildListRecipientStatsDynSQL(ListRecipientStatsDynParams{
+		qStr, args, _, err := buildListRecipientStatsSQL(ListRecipientStatsParams{
 			Limit:  20,
 			Offset: 10,
 			Select: []ListRecipientStatsColumn{sf.RecipientEmail.Col(), sf.CredentialCount.Col()},
@@ -1160,7 +1171,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 	// 5. Custom filter_prefix (_f_).
 	{
 		f := ListAccountsCustomPrefixFields
-		qStr, args, _, err := buildListAccountsCustomPrefixDynSQL(ListAccountsCustomPrefixDynParams{
+		qStr, args, _, err := buildListAccountsCustomPrefixSQL(ListAccountsCustomPrefixParams{
 			Filter: f.True(),
 		}, nil)
 		if err != nil {
@@ -1174,10 +1185,10 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 	// 6. Dynamic UPDATE: fixed assignment + dynamic Set/Clear/Add/RemoveKey + RETURNING select + ErrEmptyUpdate.
 	{
 		f := UpdateAccountFields
-		if _, _, _, err := buildUpdateAccountDynSQL(UpdateAccountDynParams{ID: "acc_1", Filter: f.True()}, nil); !errors.Is(err, sqlc.ErrEmptyUpdate) {
+		if _, _, _, err := buildUpdateAccountSQL(UpdateAccountParams{ID: "acc_1", Filter: f.True()}, nil); !errors.Is(err, sqlc.ErrEmptyUpdate) {
 			t.Fatalf("expected ErrEmptyUpdate, got %v", err)
 		}
-		qStr, args, _, err := buildUpdateAccountDynSQL(UpdateAccountDynParams{
+		qStr, args, _, err := buildUpdateAccountSQL(UpdateAccountParams{
 			ID:     "acc_1",
 			Filter: f.Email.Neq("blocked@x.com"),
 			Select: []UpdateAccountColumn{f.ID.Col(), f.OrgName.Col()},
@@ -1205,7 +1216,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 	// 6b. Dynamic UPDATE deduplicates repeated SET on same column.
 	{
 		f := UpdateAccountFields
-		qStr, args, _, err := buildUpdateAccountDynSQL(UpdateAccountDynParams{
+		qStr, args, _, err := buildUpdateAccountSQL(UpdateAccountParams{
 			ID:     "acc_1",
 			Filter: f.True(),
 			Set: []UpdateAccountSet{
@@ -1226,7 +1237,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		f := UpdateAccountAllOverridableFields
 		customTs := now.Add(time.Hour)
 		// Not overridden: fixed update_time = $2 is kept, dynamic org_name = $3.
-		qStr, args, err := buildUpdateAccountAllOverridableDynSQL(UpdateAccountAllOverridableDynParams{
+		qStr, args, err := buildUpdateAccountAllOverridableSQL(UpdateAccountAllOverridableParams{
 			ID:         "acc_1",
 			UpdateTime: ` + updateTimeVal + `,
 			Set:        []UpdateAccountAllOverridableSet{f.OrgName.Set("Acme")},
@@ -1239,7 +1250,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		}
 
 		// Overridden: fixed update_time param is NOT bound at all; SQL uses contiguous $1 and $2!
-		qStr2, args2, err := buildUpdateAccountAllOverridableDynSQL(UpdateAccountAllOverridableDynParams{
+		qStr2, args2, err := buildUpdateAccountAllOverridableSQL(UpdateAccountAllOverridableParams{
 			ID:         "acc_1",
 			UpdateTime: ` + updateTimeVal + `,
 			Set:        []UpdateAccountAllOverridableSet{f.UpdateTime.Set(customTs)},
@@ -1255,7 +1266,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 	// 7. Dynamic update(*) allows setting JSONB/any column.
 	{
 		f := UpdateCredentialAllFields
-		qStr, args, err := buildUpdateCredentialAllDynSQL(UpdateCredentialAllDynParams{
+		qStr, args, err := buildUpdateCredentialAllSQL(UpdateCredentialAllParams{
 			ID: "crd_1",
 			Set: []UpdateCredentialAllSet{
 				f.Attributes.Set(` + rawJSONExpr + `),
@@ -1272,7 +1283,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 
 	// 8. Dynamic DELETE fails closed (FALSE) when Filter omitted.
 	{
-		qStr, args, err := buildDeleteCredentialsDynSQL(DeleteCredentialsDynParams{})
+		qStr, args, err := buildDeleteCredentialsSQL(DeleteCredentialsParams{})
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
@@ -1284,7 +1295,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 	// 10. Empty In / NotIn and fail-closed empty Or() inside And().
 	{
 		f := ListCredentialsFields
-		qStr, args, _, err := buildListCredentialsDynSQL(ListCredentialsDynParams{
+		qStr, args, _, err := buildListCredentialsSQL(ListCredentialsParams{
 			Published: true,
 			Limit:     1,
 			Filter:    f.And(f.ID.In(), f.RecipientEmail.NotIn(), f.Or()),

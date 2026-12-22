@@ -15,7 +15,6 @@ import (
 type Options struct {
 	Package                      string            `json:"package"`
 	SQLPackage                   string            `json:"sql_package"`
-	MethodSuffix                 string            `json:"method_suffix"`
 	FilterPrefix                 string            `json:"filter_prefix"`
 	OutputFilesSuffix            string            `json:"output_files_suffix"`
 	EmitPointersForNullTypes     bool              `json:"emit_pointers_for_null_types"`
@@ -121,7 +120,6 @@ func (g *GoTypeSpec) UnmarshalJSON(data []byte) error {
 func ParseOptions(req *plugin.GenerateRequest) (*Options, error) {
 	opts := &Options{
 		SQLPackage:        "database/sql",
-		MethodSuffix:      "Dyn",
 		FilterPrefix:      "__",
 		OutputFilesSuffix: "_dyn",
 		Initialisms:       []string{"id"},

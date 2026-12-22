@@ -70,7 +70,16 @@ plugins:
       cmd: /path/to/sqlc-gen-dyn
 sql:
   - engine: postgresql
-    # ...
+    schema: schema.sql
+    queries: internal/sqlc/queries
+    gen:
+      go:
+        package: sqlc
+        out: internal/gen/sqlc
+        sql_package: database/sql # or pgx/v5
+  - engine: postgresql
+    schema: schema.sql
+    queries: internal/sqlc/dynqueries
     codegen:
       - out: internal/gen/sqlc
         plugin: dyn
@@ -95,11 +104,11 @@ sql:
 - `go.mod` — Single root module `github.com/srikrsna/sqlc` (`go 1.27.3`); direct deps: `pg_query_go/v6`, `plugin-sdk-go`, `jinzhu/inflection`.
 - `cmd/sqlc-gen-dyn/main.go` — Process plugin entrypoint.
 - `dyn/directives.go` — `-- dynamic: ...` comment parser (`Directives`, `ParseDirectives`).
-- `dyn/options.go` — Plugin/global JSON options, `GoTypeSpec` custom unmarshaler, defaults (`method_suffix="Dyn"`, `filter_prefix="__"`, `output_files_suffix="_dyn"`, `sql_package="database/sql"`).
+- `dyn/options.go` — Plugin/global JSON options, `GoTypeSpec` custom unmarshaler, defaults (`filter_prefix="__"`, `output_files_suffix="_dyn"`, `sql_package="database/sql"`).
 - `dyn/types.go` — `CatalogIndex`, `BuildCatalogIndex`, `ResolveColumnType`, `MatchModelStruct`, naming/inflection helpers.
 - `dyn/analyzer.go` — `AnalyzedQuery` IR, `AnalyzeQuery`, `astWalker`, clause span extraction, SQL segmentation, and static parameter renumbering.
 - `sqlc.go` — Stdlib-only runtime library (`package sqlc`) imported by generated `*_dyn.sql.go` files (`ErrEmptyUpdate`, `Filter`, `Order`, `Set`, `Combinators`, operator handles, `Args`, `BuildWhere`, `AssembleSelect`/`Set`/`Order`).
-- `dyn/codegen.go` — `Generate` and per-file `*_dyn.sql.go` emitter (phantom scope tags, type aliases, typed field namespaces, builders, row scanners, generic `*Col[T]` helpers).
+- `dyn/codegen.go` — `Generate` and per-file `*_dyn.sql.go` emitter (phantom scope tags, type aliases, custom `<QueryName>Row` structs, typed field namespaces, builders, row scanners, generic `*Col[T]` helpers).
 - `dyn/dyn_test.go` — Unit tests for directives/options/types/errors plus `TestEndToEndSqlcGenerate` (full `sqlc generate` + `go test` for `database/sql` and `pgx/v5`).
 - `dyn/codegen_test.go` — In-process `TestInProcessGenerateComprehensive` covering complex SQL constructs across 4 option/driver matrices.
 
