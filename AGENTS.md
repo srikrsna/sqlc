@@ -36,7 +36,7 @@ sqlc generate (protobuf GenerateRequest on stdin)
 
 ## Key Directories
 
-- `sqlc.go` / `sqlc_test.go` — Zero-dependency root runtime package (`package sqlc`, imported as `github.com/srikrsna/sqlc`) exporting generic query-scoped types (`Filter[S]`, `Order[S]`, `Set[S]`, `Combinators[S]`, `SelectCol[C, T]`, operator handles, and SQL assembly helpers).
+- `sqlc.go` / `sqlc_test.go` — Zero-dependency root runtime package (`package sqlc`, imported as `github.com/srikrsna/sqlc`) exporting generic query-scoped types (`Filter[S]`, `Order[S]`, `Set[S]`, `Column[S]`, `TypedSelect[T]`, `SelectCol[S, T]`, `TupleValue[S]`, `Combinators[S]`, top-level `And`/`Or`/`Not`/`True`/`False`/`TupleGt`/`TupleGte`/`TupleLt`/`TupleLte`, operator handles, and SQL assembly helpers).
 - `cmd/sqlc-gen-dyn/` — Thin plugin binary entrypoint (`main.go`) invoking `plugin-sdk-go/codegen.Run(dyn.Generate)`.
 - `dyn/` — Core codegen library package implementing directive parsing, option loading, catalog/type resolution, PostgreSQL AST analysis, Go code generation, and all tests (`package dyn_test`).
 - `.bin/` *(gitignored via `.git/info/exclude`)* — Local build output target for the plugin binary.

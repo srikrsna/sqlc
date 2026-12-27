@@ -70,8 +70,8 @@ func BuildWhere[S any](f Filter[S], nextArg func(any) string) string {
 }
 
 // AssembleSelect renders a dynamic SELECT/RETURNING column list from query-scoped
-// column tokens, falling back to defaultSQL when cols is empty.
-func AssembleSelect[C ~uint16](cols []C, exprs []string, defaultSQL, methodName string) (string, error) {
+// column handles, falling back to defaultSQL when cols is empty.
+func AssembleSelect[S any](cols []Column[S], exprs []string, defaultSQL, methodName string) (string, error) {
 	if len(cols) == 0 {
 		return defaultSQL, nil
 	}
@@ -80,9 +80,9 @@ func AssembleSelect[C ~uint16](cols []C, exprs []string, defaultSQL, methodName 
 		if i > 0 {
 			sb.WriteString(", ")
 		}
-		idx := int(col)
+		idx := int(ColID(col))
 		if idx <= 0 || idx >= len(exprs) || exprs[idx] == "" {
-			return "", fmt.Errorf("%s: invalid column %d", methodName, col)
+			return "", fmt.Errorf("%s: invalid column %d", methodName, idx)
 		}
 		sb.WriteString(exprs[idx])
 	}
@@ -142,19 +142,24 @@ func AssembleOrder[S any](orders []Order[S], fallbackSQL string) string {
 	return " ORDER BY " + strings.Join(parts, ", ") + " "
 }
 
-// Combinators is embedded into generated query Fields structs to provide
-// query-scoped boolean combinators (And, Or, Not, True, False).
-type Combinators[S any] struct{}
-
-func (Combinators[S]) True() Filter[S] {
-	return filterTrue[S]()
+// True returns a filter that always evaluates to TRUE.
+func True[S any]() Filter[S] {
+	return Filter[S]{
+		valid: true,
+		build: func(func(any) string) string { return "TRUE" },
+	}
 }
 
-func (Combinators[S]) False() Filter[S] {
-	return filterFalse[S]()
+// False returns a filter that always evaluates to FALSE.
+func False[S any]() Filter[S] {
+	return Filter[S]{
+		valid: true,
+		build: func(func(any) string) string { return "FALSE" },
+	}
 }
 
-func (Combinators[S]) And(preds ...Filter[S]) Filter[S] {
+// And combines active predicates with SQL AND (skipping zero-value filters).
+func And[S any](preds ...Filter[S]) Filter[S] {
 	active := make([]Filter[S], 0, len(preds))
 	for _, p := range preds {
 		if p.valid && p.build != nil {
@@ -184,7 +189,9 @@ func (Combinators[S]) And(preds ...Filter[S]) Filter[S] {
 	}
 }
 
-func (Combinators[S]) Or(preds ...Filter[S]) Filter[S] {
+// Or combines active predicates with SQL OR.
+// An empty disjunction fails closed to FALSE (both at top level and inside And).
+func Or[S any](preds ...Filter[S]) Filter[S] {
 	active := make([]Filter[S], 0, len(preds))
 	for _, p := range preds {
 		if p.valid && p.build != nil {
@@ -192,8 +199,7 @@ func (Combinators[S]) Or(preds ...Filter[S]) Filter[S] {
 		}
 	}
 	if len(active) == 0 {
-		// Empty disjunction fails closed to FALSE (both at top level and inside And).
-		return filterFalse[S]()
+		return False[S]()
 	}
 	if len(active) == 1 {
 		return active[0]
@@ -215,7 +221,8 @@ func (Combinators[S]) Or(preds ...Filter[S]) Filter[S] {
 	}
 }
 
-func (Combinators[S]) Not(pred Filter[S]) Filter[S] {
+// Not negates a predicate with SQL NOT.
+func Not[S any](pred Filter[S]) Filter[S] {
 	if !pred.valid || pred.build == nil {
 		return Filter[S]{}
 	}
@@ -227,19 +234,83 @@ func (Combinators[S]) Not(pred Filter[S]) Filter[S] {
 	}
 }
 
-func filterTrue[S any]() Filter[S] {
+// TupleValue binds a query-scoped ordered column to a typed value for PostgreSQL
+// row-constructor comparisons such as (col1, col2) > ($1, $2).
+// Construct values via an ordered field handle's Bind method.
+type TupleValue[Scope any] struct {
+	col string
+	val any
+}
+
+func tupleCmp[S any](op string, vals []TupleValue[S]) Filter[S] {
+	if len(vals) == 0 {
+		return Filter[S]{}
+	}
+	cp := make([]TupleValue[S], len(vals))
+	for i, v := range vals {
+		if v.col == "" {
+			return Filter[S]{}
+		}
+		cp[i] = v
+	}
 	return Filter[S]{
 		valid: true,
-		build: func(func(any) string) string { return "TRUE" },
+		build: func(nextArg func(any) string) string {
+			if len(cp) == 1 {
+				return cp[0].col + " " + op + " " + nextArg(cp[0].val)
+			}
+			var sb strings.Builder
+			sb.WriteByte('(')
+			for i, v := range cp {
+				if i > 0 {
+					sb.WriteString(", ")
+				}
+				sb.WriteString(v.col)
+			}
+			sb.WriteString(") ")
+			sb.WriteString(op)
+			sb.WriteString(" (")
+			for i, v := range cp {
+				if i > 0 {
+					sb.WriteString(", ")
+				}
+				sb.WriteString(nextArg(v.val))
+			}
+			sb.WriteByte(')')
+			return sb.String()
+		},
 	}
 }
 
-func filterFalse[S any]() Filter[S] {
-	return Filter[S]{
-		valid: true,
-		build: func(func(any) string) string { return "FALSE" },
-	}
-}
+// TupleGt builds a PostgreSQL row-constructor greater-than comparison: (c1, c2) > ($1, $2).
+// Empty or zero-value elements fail closed to FALSE.
+func TupleGt[S any](vals ...TupleValue[S]) Filter[S] { return tupleCmp(">", vals) }
+
+// TupleGte builds a PostgreSQL row-constructor greater-than-or-equal comparison: (c1, c2) >= ($1, $2).
+// Empty or zero-value elements fail closed to FALSE.
+func TupleGte[S any](vals ...TupleValue[S]) Filter[S] { return tupleCmp(">=", vals) }
+
+// TupleLt builds a PostgreSQL row-constructor less-than comparison: (c1, c2) < ($1, $2).
+// Empty or zero-value elements fail closed to FALSE.
+func TupleLt[S any](vals ...TupleValue[S]) Filter[S] { return tupleCmp("<", vals) }
+
+// TupleLte builds a PostgreSQL row-constructor less-than-or-equal comparison: (c1, c2) <= ($1, $2).
+// Empty or zero-value elements fail closed to FALSE.
+func TupleLte[S any](vals ...TupleValue[S]) Filter[S] { return tupleCmp("<=", vals) }
+
+// Combinators is embedded into generated query Fields structs to provide
+// query-scoped boolean combinators (And, Or, Not, True, False) and tuple comparisons.
+type Combinators[S any] struct{}
+
+func (Combinators[S]) True() Filter[S]                          { return True[S]() }
+func (Combinators[S]) False() Filter[S]                         { return False[S]() }
+func (Combinators[S]) And(preds ...Filter[S]) Filter[S]         { return And(preds...) }
+func (Combinators[S]) Or(preds ...Filter[S]) Filter[S]          { return Or(preds...) }
+func (Combinators[S]) Not(pred Filter[S]) Filter[S]             { return Not(pred) }
+func (Combinators[S]) TupleGt(vals ...TupleValue[S]) Filter[S]  { return TupleGt(vals...) }
+func (Combinators[S]) TupleGte(vals ...TupleValue[S]) Filter[S] { return TupleGte(vals...) }
+func (Combinators[S]) TupleLt(vals ...TupleValue[S]) Filter[S]  { return TupleLt(vals...) }
+func (Combinators[S]) TupleLte(vals ...TupleValue[S]) Filter[S] { return TupleLte(vals...) }
 
 var likeReplacer = strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_")
 
@@ -258,31 +329,43 @@ func copySlice[E any](vs []E) []E {
 
 // --- Selection handle ---
 
-// Selectable is implemented by SelectCol[C, T] handles for type-inferred single-column queries.
-type Selectable[C any, T any] interface {
-	dynSelectCol() (C, *T)
+// Column is a query-scoped selectable column implemented by every selectable field handle
+// on <QueryName>Fields.
+type Column[Scope any] interface {
+	dynCol() (Scope, uint16)
 }
 
-// ExtractSelectCol extracts the underlying column token from a Selectable handle.
-func ExtractSelectCol[C any, T any](s Selectable[C, T]) C {
-	c, _ := s.dynSelectCol()
-	return c
+// TypedSelect associates a selectable column handle with its Go scan result type T
+// for type-inferred single-column helpers (<QueryName>Col).
+type TypedSelect[T any] interface {
+	dynSelectType() *T
+}
+
+// ColID extracts the 1-indexed column ID from a Column handle (0 if nil).
+func ColID[S any](c Column[S]) uint16 {
+	if c == nil {
+		return 0
+	}
+	_, id := c.dynCol()
+	return id
 }
 
 // SelectCol identifies a selectable column and its Go result type.
-type SelectCol[C any, T any] struct {
-	col C
+type SelectCol[Scope any, T any] struct {
+	id uint16
 }
 
 // NewSelect constructs a SelectCol handle.
-func NewSelect[C any, T any](col C) SelectCol[C, T] {
-	return SelectCol[C, T]{col: col}
+func NewSelect[Scope any, T any](id uint16) SelectCol[Scope, T] {
+	return SelectCol[Scope, T]{id: id}
 }
 
-// Col returns the query-scoped column token for use in DynParams.Select.
-func (h SelectCol[C, T]) Col() C { return h.col }
+func (h SelectCol[Scope, T]) dynCol() (Scope, uint16) {
+	var zero Scope
+	return zero, h.id
+}
 
-func (h SelectCol[C, T]) dynSelectCol() (C, *T) { return h.col, nil }
+func (h SelectCol[Scope, T]) dynSelectType() *T { return nil }
 
 // --- Ordering handle ---
 
@@ -366,7 +449,7 @@ func NewComparable[S any, T any](col string) ComparableOps[S, T] {
 
 func (h ComparableOps[S, T]) In(vs ...T) Filter[S] {
 	if len(vs) == 0 {
-		return filterFalse[S]()
+		return False[S]()
 	}
 	cp := make([]T, len(vs))
 	copy(cp, vs)
@@ -390,7 +473,7 @@ func (h ComparableOps[S, T]) In(vs ...T) Filter[S] {
 
 func (h ComparableOps[S, T]) NotIn(vs ...T) Filter[S] {
 	if len(vs) == 0 {
-		return filterTrue[S]()
+		return True[S]()
 	}
 	cp := make([]T, len(vs))
 	copy(cp, vs)
@@ -447,6 +530,12 @@ func (h OrderedOps[S, T]) Lte(v T) Filter[S] {
 		valid: true,
 		build: func(nextArg func(any) string) string { return h.col + " <= " + nextArg(v) },
 	}
+}
+
+// Bind pairs this column with v for use in PostgreSQL row-constructor comparisons
+// (TupleGt, TupleGte, TupleLt, TupleLte).
+func (h OrderedOps[S, T]) Bind(v T) TupleValue[S] {
+	return TupleValue[S]{col: h.col, val: v}
 }
 
 // TextOps adds string matching predicates (Contains, HasPrefix, Like, ILike, EqualFold) to OrderedOps.

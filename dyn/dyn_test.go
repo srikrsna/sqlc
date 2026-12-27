@@ -841,7 +841,7 @@ func TestRuntimeExecutionAndAllFlags(t *testing.T) {
 	rows, err := q.ListCredentials(context.Background(), db, &ListCredentialsParams{
 		Published: true,
 		Limit:     5,
-		Select:    []ListCredentialsColumn{f.ID.Col(), f.RecipientEmail.Col()},
+		Select:    []ListCredentialsColumn{f.ID, f.RecipientEmail},
 		Filter:    f.True(),
 	})
 	if err != nil || len(rows) != 1 || rows[0].ID != "c1" || rows[0].RecipientEmail != "alice@example.com" {
@@ -926,7 +926,7 @@ func TestRuntimeExecution(t *testing.T) {
 	rows, err := q.ListCredentials(context.Background(), ListCredentialsParams{
 		Published: true,
 		Limit:     5,
-		Select:    []ListCredentialsColumn{f.ID.Col(), f.RecipientEmail.Col()},
+		Select:    []ListCredentialsColumn{f.ID, f.RecipientEmail},
 		Filter:    f.True(),
 	})
 	if err != nil || len(rows) != 1 || rows[0].ID != "c1" || rows[0].RecipientEmail != "bob@example.com" {
@@ -1030,7 +1030,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		qStr, args, selCols, err := buildListCredentialsSQL(ListCredentialsParams{
 			Published: true,
 			Limit:     10,
-			Select:    []ListCredentialsColumn{f.ID.Col(), f.RecipientEmail.Col(), f.Parent.Col()},
+			Select:    []ListCredentialsColumn{f.ID, f.RecipientEmail, f.Parent},
 			Filter: f.And(
 				f.Parent.Contains("acc_123"),
 				f.Or(
@@ -1118,7 +1118,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		f := ListCredentialsWithAccountFields
 		qStr, args, _, err := buildListCredentialsWithAccountSQL(ListCredentialsWithAccountParams{
 			Limit:  5,
-			Select: []ListCredentialsWithAccountColumn{f.C.ID.Col(), f.AccountOrgName.Col(), f.A.Status.Col()},
+			Select: []ListCredentialsWithAccountColumn{f.C.ID, f.AccountOrgName, f.A.Status},
 			Filter: f.And(
 				f.A.Status.Eq(AccountStatusActive),
 				f.C.RecipientEmail.EqualFold("USER@EXAMPLE.COM"),
@@ -1147,7 +1147,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		qStr, args, _, err := buildListRecipientStatsSQL(ListRecipientStatsParams{
 			Limit:  20,
 			Offset: 10,
-			Select: []ListRecipientStatsColumn{sf.RecipientEmail.Col(), sf.CredentialCount.Col()},
+			Select: []ListRecipientStatsColumn{sf.RecipientEmail, sf.CredentialCount},
 			Creds:  cf.And(cf.Parent.Contains("acc_1"), cf.Published.Eq(true)),
 			Agg:    af.And(af.CredentialCount.Gte(2), af.LatestPublish.Gte(now)),
 			OrderBy: []ListRecipientStatsOrder{
@@ -1191,7 +1191,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		qStr, args, _, err := buildUpdateAccountSQL(UpdateAccountParams{
 			ID:     "acc_1",
 			Filter: f.Email.Neq("blocked@x.com"),
-			Select: []UpdateAccountColumn{f.ID.Col(), f.OrgName.Col()},
+			Select: []UpdateAccountColumn{f.ID, f.OrgName},
 			Set: []UpdateAccountSet{
 				f.OrgName.Set("Acme"),
 				f.Entitlements.Add(5),
@@ -1306,6 +1306,163 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 		if !strings.Contains(qStr, "(FALSE) AND (TRUE) AND (FALSE)") || len(args) != 2 {
 			t.Fatalf("unexpected empty In/NotIn/Or SQL: %s, args=%v", qStr, args)
 		}
+	}
+
+	// 11. Functions accepting query-specific and cross-query generic filters + nil column guard.
+	{
+		withEmail := func(base ListCredentialsFilter, email string) ListCredentialsFilter {
+			f := ListCredentialsFields
+			return f.And(base, f.RecipientEmail.Eq(email))
+		}
+		combineAnd := func(base ListCredentialsFilter, extra ListCredentialsFilter) ListCredentialsFilter {
+			return sqlc.And(base, extra)
+		}
+		f := ListCredentialsFields
+		flt := combineAnd(withEmail(f.Published.Eq(true), "a@b.com"), sqlc.Not(f.Void.Eq(true)))
+		qStr, args, _, err := buildListCredentialsSQL(ListCredentialsParams{
+			Published: true,
+			Limit:     1,
+			Filter:    flt,
+		}, nil)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !strings.Contains(qStr, "c.recipient_email = $4") || !strings.Contains(qStr, "NOT (c.void = $5)") || len(args) != 5 {
+			t.Fatalf("unexpected composed filter SQL=%s args=%#v", qStr, args)
+		}
+
+		// Nil column in Select must return an error, not panic.
+		if _, _, _, err := buildListCredentialsSQL(ListCredentialsParams{
+			Published: true,
+			Limit:     1,
+			Select:    []ListCredentialsColumn{nil},
+			Filter:    f.True(),
+		}, nil); err == nil {
+			t.Fatalf("expected error for nil column in Select")
+		}
+	}
+}
+
+func combineGenericFilter[S any](base sqlc.Filter[S], extra ...sqlc.Filter[S]) sqlc.Filter[S] {
+	all := append([]sqlc.Filter[S]{base}, extra...)
+	return sqlc.And(all...)
+}
+
+type orderedPageField[S, T any] interface {
+	Eq(T) sqlc.Filter[S]
+	Gt(T) sqlc.Filter[S]
+	Lt(T) sqlc.Filter[S]
+	Bind(T) sqlc.TupleValue[S]
+}
+
+type testPageToken[S any] struct {
+	bound sqlc.TupleValue[S]
+	eq    sqlc.Filter[S]
+	after sqlc.Filter[S]
+	desc  bool
+}
+
+func newTestPageToken[S, T any](col orderedPageField[S, T], v T) testPageToken[S] {
+	return testPageToken[S]{bound: col.Bind(v), eq: col.Eq(v), after: col.Gt(v)}
+}
+
+func newTestPageTokenDesc[S, T any](col orderedPageField[S, T], v T) testPageToken[S] {
+	return testPageToken[S]{bound: col.Bind(v), eq: col.Eq(v), after: col.Lt(v), desc: true}
+}
+
+func testPaginationPredicate[S any](tokens ...testPageToken[S]) sqlc.Filter[S] {
+	if len(tokens) == 0 {
+		return sqlc.True[S]()
+	}
+	asc, desc := 0, 0
+	for _, t := range tokens {
+		if t.desc {
+			desc++
+		} else {
+			asc++
+		}
+	}
+	if asc == 0 || desc == 0 {
+		vals := make([]sqlc.TupleValue[S], len(tokens))
+		for i, t := range tokens {
+			vals[i] = t.bound
+		}
+		if asc > 0 {
+			return sqlc.TupleGt(vals...)
+		}
+		return sqlc.TupleLt(vals...)
+	}
+	var branches []sqlc.Filter[S]
+	var prev []sqlc.Filter[S]
+	for _, t := range tokens {
+		if len(prev) == 0 {
+			branches = append(branches, t.after)
+		} else {
+			branches = append(branches, sqlc.And(append(append([]sqlc.Filter[S](nil), prev...), t.after)...))
+		}
+		prev = append(prev, t.eq)
+	}
+	return sqlc.Or(branches...)
+}
+
+func TestGenericFilterHelper(t *testing.T) {
+	f := ListCredentialsFields
+	flt := combineGenericFilter(f.Published.Eq(true), sqlc.Or(f.Void.Eq(false), f.RecipientEmail.Eq("x@y.com")))
+	qStr, args, _, err := buildListCredentialsSQL(ListCredentialsParams{
+		Published: true,
+		Limit:     1,
+		Filter:    flt,
+	}, nil)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !strings.Contains(qStr, "c.published = $3") || !strings.Contains(qStr, "c.recipient_email = $5") || len(args) != 5 {
+		t.Fatalf("unexpected generic filter helper SQL=%s args=%#v", qStr, args)
+	}
+
+	// Uniform ASC cursor uses PostgreSQL tuple comparison: (c.view_count, c.id) > ($3, $4).
+	qAsc, argsAsc, _, err := buildListCredentialsSQL(ListCredentialsParams{
+		Published: true,
+		Limit:     10,
+		Filter: testPaginationPredicate(
+			newTestPageToken(f.ViewCount, int64(42)),
+			newTestPageToken(f.ID, "crd_1"),
+		),
+	}, nil)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !strings.Contains(qAsc, "(c.view_count, c.id) > ($3, $4)") || len(argsAsc) != 4 || argsAsc[2] != int64(42) || argsAsc[3] != "crd_1" {
+		t.Fatalf("unexpected ASC tuple pagination SQL=%s args=%#v", qAsc, argsAsc)
+	}
+
+	// Mixed DESC + ASC cursor uses OR/AND expansion on joined table alias fields too.
+	jf := ListCredentialsWithAccountFields
+	qMixed, argsMixed, _, err := buildListCredentialsWithAccountSQL(ListCredentialsWithAccountParams{
+		Limit: 10,
+		Filter: testPaginationPredicate(
+			newTestPageTokenDesc(jf.A.OrgName, "Acme"),
+			newTestPageToken(jf.C.ID, "crd_9"),
+		),
+	}, nil)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !strings.Contains(qMixed, "(a.org_name < $2) OR ((a.org_name = $3) AND (c.id > $4))") || len(argsMixed) != 4 {
+		t.Fatalf("unexpected mixed cursor SQL=%s args=%#v", qMixed, argsMixed)
+	}
+
+	// Direct f.TupleLt without generic helper.
+	qDirect, argsDirect, _, err := buildListCredentialsSQL(ListCredentialsParams{
+		Published: true,
+		Limit:     10,
+		Filter:    f.TupleLt(f.ViewCount.Bind(7), f.ID.Bind("crd_2")),
+	}, nil)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !strings.Contains(qDirect, "(c.view_count, c.id) < ($3, $4)") || len(argsDirect) != 4 {
+		t.Fatalf("unexpected direct TupleLt SQL=%s args=%#v", qDirect, argsDirect)
 	}
 }
 ` + runtimeExecTest

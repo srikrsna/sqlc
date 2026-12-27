@@ -9,10 +9,9 @@ import (
 )
 
 type testScope struct{}
-type testCol uint16
 
 const (
-	colID testCol = iota + 1
+	colID uint16 = iota + 1
 	colName
 )
 
@@ -81,8 +80,95 @@ func TestRuntimeFiltersAndCombinators(t *testing.T) {
 		!strings.Contains(got, "NOT (FALSE)") {
 		t.Fatalf("unexpected WHERE SQL:\n%s", got)
 	}
-	if len(da.Values()) < 20 || da.Values()[0] != "static" {
-		t.Fatalf("unexpected args: %#v", da.Values())
+	// Top-level generic combinators work across any query Scope.
+	da2 := sqlc.NewArgs()
+	genericPred := sqlc.And(sqlc.True[testScope](), sqlc.Not(sqlc.False[testScope]()), sqlc.Or(id.Eq("x")))
+	if got2 := sqlc.BuildWhere(genericPred, da2.Add); got2 != "((TRUE) AND (NOT (FALSE)) AND (id = $1))" {
+		t.Fatalf("generic combinators: got %q", got2)
+	}
+}
+
+func TestRuntimeTupleComparisons(t *testing.T) {
+	var comb sqlc.Combinators[testScope]
+	id := sqlc.NewText[testScope]("id")
+	score := sqlc.NewOrdered[testScope, int64]("score")
+
+	// Multi-column tuple comparisons.
+	tests := []struct {
+		name     string
+		pred     sqlc.Filter[testScope]
+		wantSQL  string
+		wantArgs []any
+	}{
+		{
+			name:     "TupleGt",
+			pred:     sqlc.TupleGt(score.Bind(10), id.Bind("a")),
+			wantSQL:  "((score, id) > ($1, $2))",
+			wantArgs: []any{int64(10), "a"},
+		},
+		{
+			name:     "TupleGte",
+			pred:     comb.TupleGte(score.Bind(10), id.Bind("a")),
+			wantSQL:  "((score, id) >= ($1, $2))",
+			wantArgs: []any{int64(10), "a"},
+		},
+		{
+			name:     "TupleLt",
+			pred:     sqlc.TupleLt(score.Bind(10), id.Bind("a")),
+			wantSQL:  "((score, id) < ($1, $2))",
+			wantArgs: []any{int64(10), "a"},
+		},
+		{
+			name:     "TupleLte",
+			pred:     comb.TupleLte(score.Bind(10), id.Bind("a")),
+			wantSQL:  "((score, id) <= ($1, $2))",
+			wantArgs: []any{int64(10), "a"},
+		},
+		{
+			name:     "SingleElement",
+			pred:     comb.TupleGt(id.Bind("z")),
+			wantSQL:  "(id > $1)",
+			wantArgs: []any{"z"},
+		},
+		{
+			name:    "EmptyFailsClosed",
+			pred:    sqlc.TupleGt[testScope](),
+			wantSQL: "FALSE",
+		},
+		{
+			name:    "ZeroValueFailsClosed",
+			pred:    sqlc.TupleLt(score.Bind(1), sqlc.TupleValue[testScope]{}),
+			wantSQL: "FALSE",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			da := sqlc.NewArgs()
+			got := sqlc.BuildWhere(tc.pred, da.Add)
+			if got != tc.wantSQL {
+				t.Fatalf("got SQL %q, want %q", got, tc.wantSQL)
+			}
+			args := da.Values()
+			if len(args) != len(tc.wantArgs) {
+				t.Fatalf("got args %#v, want %#v", args, tc.wantArgs)
+			}
+			for i := range args {
+				if args[i] != tc.wantArgs[i] {
+					t.Fatalf("arg[%d] = %#v, want %#v", i, args[i], tc.wantArgs[i])
+				}
+			}
+		})
+	}
+
+	// Mutating the input slice after constructing the filter must not affect rendered SQL.
+	vals := []sqlc.TupleValue[testScope]{score.Bind(1), id.Bind("a")}
+	pred := sqlc.TupleGt(vals...)
+	vals[0] = score.Bind(999)
+	da := sqlc.NewArgs()
+	_ = sqlc.BuildWhere(pred, da.Add)
+	if da.Values()[0] != int64(1) {
+		t.Fatalf("expected defensive copy, got %#v", da.Values())
 	}
 }
 
@@ -91,21 +177,27 @@ func TestRuntimeSelectOrderSet(t *testing.T) {
 		colID:   "id",
 		colName: "name",
 	}
-	// Select default, subset, and invalid column error.
-	if s, err := sqlc.AssembleSelect[testCol](nil, exprs[:], "id, name", "Q"); err != nil || s != "id, name" {
+	hID := sqlc.NewSelect[testScope, string](colID)
+	hName := sqlc.NewSelect[testScope, string](colName)
+	hBad := sqlc.NewSelect[testScope, string](99)
+
+	// Select default, subset (passing handles directly without .Col()), nil, and invalid column error.
+	if s, err := sqlc.AssembleSelect[testScope](nil, exprs[:], "id, name", "Q"); err != nil || s != "id, name" {
 		t.Fatalf("default select: got %q, %v", s, err)
 	}
-	if s, err := sqlc.AssembleSelect([]testCol{colName}, exprs[:], "id, name", "Q"); err != nil || s != "name" {
+	if s, err := sqlc.AssembleSelect([]sqlc.Column[testScope]{hName, hID}, exprs[:], "id, name", "Q"); err != nil || s != "name, id" {
 		t.Fatalf("subset select: got %q, %v", s, err)
 	}
-	if _, err := sqlc.AssembleSelect([]testCol{99}, exprs[:], "id, name", "Q"); err == nil {
+	if _, err := sqlc.AssembleSelect([]sqlc.Column[testScope]{nil}, exprs[:], "id, name", "Q"); err == nil {
+		t.Fatal("expected error for nil column")
+	}
+	if _, err := sqlc.AssembleSelect([]sqlc.Column[testScope]{hBad}, exprs[:], "id, name", "Q"); err == nil {
 		t.Fatal("expected invalid column error")
 	}
 
-	// SelectCol & ExtractSelectCol.
-	h := sqlc.NewSelect[testCol, string](colName)
-	if h.Col() != colName || sqlc.ExtractSelectCol(h) != colName {
-		t.Fatalf("unexpected SelectCol token: %v", h.Col())
+	// ColID extraction.
+	if sqlc.ColID[testScope](hName) != colName || sqlc.ColID[testScope](nil) != 0 {
+		t.Fatalf("unexpected ColID: %v", sqlc.ColID[testScope](hName))
 	}
 
 	// Order assembly.

@@ -257,7 +257,7 @@ type fieldSpec struct {
 	OrderCol    *OrderColumn
 	OrderScope  string
 	SelectCol   *SelectColumn
-	SelectType  string
+	SelectScope string
 	UpdateCol   *UpdateColumn
 	UpdateScope string
 }
@@ -293,27 +293,28 @@ func writeAnalyzedQuery(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options) error
 	}
 
 	// 1. Emit phantom scope tag(s) and query-scoped type aliases backed by package sqlc.
-	if hasPrimaryFilter || aq.Directives.Order || aq.Directives.Update {
+	if hasPrimaryFilter || aq.Directives.Select || aq.Directives.Order || aq.Directives.Update {
 		fmt.Fprintf(b, "type %s struct{}\n\n", qScope)
 	}
 
 	if aq.Directives.Select {
 		colType := qName + "Column"
+		colConstPrefix := lowerFirst(qName) + "Col"
 		fmt.Fprintf(b, "// %s identifies a selectable column of %s.\n", colType, qName)
-		fmt.Fprintf(b, "type %s uint16\n\n", colType)
+		fmt.Fprintf(b, "type %s = sqlc.Column[%s]\n\n", colType, qScope)
 		fmt.Fprintf(b, "const (\n")
 		for i, sc := range aq.SelectCols {
 			if i == 0 {
-				fmt.Fprintf(b, "\t%sCol%s %s = iota + 1\n", qName, sc.GoName, colType)
+				fmt.Fprintf(b, "\t%s%s uint16 = iota + 1\n", colConstPrefix, sc.GoName)
 			} else {
-				fmt.Fprintf(b, "\t%sCol%s\n", qName, sc.GoName)
+				fmt.Fprintf(b, "\t%s%s\n", colConstPrefix, sc.GoName)
 			}
 		}
 		fmt.Fprintf(b, ")\n\n")
 
 		fmt.Fprintf(b, "var %sSelectExprs = [...]string{\n", lowerFirst(qName))
 		for _, sc := range aq.SelectCols {
-			fmt.Fprintf(b, "\t%sCol%s: %q,\n", qName, sc.GoName, sc.SQLExpr)
+			fmt.Fprintf(b, "\t%s%s: %q,\n", colConstPrefix, sc.GoName, sc.SQLExpr)
 		}
 		fmt.Fprintf(b, "}\n\n")
 	}
@@ -510,7 +511,7 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 				}
 				if sc, ok := selBySource[st.Alias+"."+col.DBName]; ok {
 					fs.SelectCol = sc
-					fs.SelectType = qName + "Column"
+					fs.SelectScope = qScope
 					matchedSelect[sc.Index] = true
 				}
 				grp.Fields = append(grp.Fields, fs)
@@ -523,9 +524,9 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 				sc := &aq.SelectCols[i]
 				if !matchedSelect[sc.Index] || sc.DBName != sc.SourceCol {
 					fs := fieldSpec{
-						GoName:     uniqueNamespaceFieldName(sc.GoName, seenTop),
-						SelectCol:  sc,
-						SelectType: qName + "Column",
+						GoName:      uniqueNamespaceFieldName(sc.GoName, seenTop),
+						SelectCol:   sc,
+						SelectScope: qScope,
 					}
 					if oc, ok := ordByGoName[sc.GoName]; ok && !matchedOrder[oc.SQLExpr] {
 						fs.OrderCol = oc
@@ -554,15 +555,15 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 				}
 				if sc, ok := selBySource[st.Alias+"."+col.DBName]; ok {
 					fs.SelectCol = sc
-					fs.SelectType = qName + "Column"
+					fs.SelectScope = qScope
 					matchedSelect[sc.Index] = true
 				} else if sc, ok := selBySource["."+col.DBName]; ok {
 					fs.SelectCol = sc
-					fs.SelectType = qName + "Column"
+					fs.SelectScope = qScope
 					matchedSelect[sc.Index] = true
 				} else if sc, ok := selByAlias[col.DBName]; ok {
 					fs.SelectCol = sc
-					fs.SelectType = qName + "Column"
+					fs.SelectScope = qScope
 					matchedSelect[sc.Index] = true
 				}
 				if uc, ok := updByCol[col.DBName]; ok {
@@ -590,7 +591,7 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 				}
 				if sc, ok := selByAlias[uc.DBName]; ok && !matchedSelect[sc.Index] {
 					fs.SelectCol = sc
-					fs.SelectType = qName + "Column"
+					fs.SelectScope = qScope
 					matchedSelect[sc.Index] = true
 				}
 				topFields = append(topFields, fs)
@@ -605,9 +606,9 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 					continue
 				}
 				fs := fieldSpec{
-					GoName:     uniqueNamespaceFieldName(sc.GoName, seenTop),
-					SelectCol:  sc,
-					SelectType: qName + "Column",
+					GoName:      uniqueNamespaceFieldName(sc.GoName, seenTop),
+					SelectCol:   sc,
+					SelectScope: qScope,
 				}
 				if oc, ok := ordByGoName[sc.GoName]; ok && !matchedOrder[oc.SQLExpr] {
 					fs.OrderCol = oc
@@ -750,7 +751,7 @@ func fieldStructTypeExpr(fs fieldSpec) string {
 		embeds = append(embeds, fmt.Sprintf("sqlc.OrderOps[%s]", fs.OrderScope))
 	}
 	if fs.SelectCol != nil {
-		embeds = append(embeds, fmt.Sprintf("sqlc.SelectCol[%s, %s]", fs.SelectType, fs.SelectCol.Type.FieldGoType))
+		embeds = append(embeds, fmt.Sprintf("sqlc.SelectCol[%s, %s]", fs.SelectScope, fs.SelectCol.Type.FieldGoType))
 	}
 	if fs.UpdateCol != nil {
 		embeds = append(embeds, updateEmbedTypes(fs.UpdateScope, fs.UpdateCol.Type)...)
@@ -892,7 +893,7 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 	if fs.SelectCol != nil {
 		parts = append(parts, struct{ field, init string }{
 			field: "SelectCol",
-			init:  fmt.Sprintf("sqlc.NewSelect[%s, %s](%sCol%s)", fs.SelectType, fs.SelectCol.Type.FieldGoType, qName, fs.SelectCol.GoName),
+			init:  fmt.Sprintf("sqlc.NewSelect[%s, %s](%sCol%s)", fs.SelectScope, fs.SelectCol.Type.FieldGoType, lowerFirst(qName), fs.SelectCol.GoName),
 		})
 	}
 	if fs.UpdateCol != nil {
@@ -1209,9 +1210,10 @@ func writeScanRow(b *bytes.Buffer, aq *AnalyzedQuery, scannerVar, itemVar, qName
 	fmt.Fprintf(b, "%s} else {\n", indent)
 	fmt.Fprintf(b, "%s\tdest := make([]any, len(selCols))\n", indent)
 	fmt.Fprintf(b, "%s\tfor idx, col := range selCols {\n", indent)
-	fmt.Fprintf(b, "%s\t\tswitch col {\n", indent)
+	fmt.Fprintf(b, "%s\t\tswitch sqlc.ColID(col) {\n", indent)
+	colConstPrefix := lowerFirst(qName) + "Col"
 	for _, sc := range aq.SelectCols {
-		fmt.Fprintf(b, "%s\t\tcase %sCol%s:\n%s\t\t\tdest[idx] = %s\n", indent, qName, sc.GoName, indent, scanDestExpr(itemVar, sc))
+		fmt.Fprintf(b, "%s\t\tcase %s%s:\n%s\t\t\tdest[idx] = %s\n", indent, colConstPrefix, sc.GoName, indent, scanDestExpr(itemVar, sc))
 	}
 	fmt.Fprintf(b, "%s\t\t}\n", indent)
 	fmt.Fprintf(b, "%s\t}\n", indent)
@@ -1260,7 +1262,8 @@ func writeSingleColHelper(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, met
 		queryRowMethod = "QueryRow"
 	}
 
-	colIface := fmt.Sprintf("sqlc.Selectable[%s, T]", colType)
+	colIface := fmt.Sprintf("interface{ %s; sqlc.TypedSelect[T] }", colType)
+	colConstPrefix := lowerFirst(qName) + "Col"
 	hasPQArrayCol := false
 	for _, sc := range aq.SelectCols {
 		if sc.Type.NeedsPQArray {
@@ -1275,11 +1278,11 @@ func writeSingleColHelper(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, met
 			return
 		}
 		fmt.Fprintf(b, "%svar scanDest any = &v\n", indent)
-		fmt.Fprintf(b, "%sswitch c {\n", indent)
+		fmt.Fprintf(b, "%sswitch sqlc.ColID(col) {\n", indent)
 		var arrCases []string
 		for _, sc := range aq.SelectCols {
 			if sc.Type.NeedsPQArray {
-				arrCases = append(arrCases, fmt.Sprintf("%sCol%s", qName, sc.GoName))
+				arrCases = append(arrCases, fmt.Sprintf("%s%s", colConstPrefix, sc.GoName))
 			}
 		}
 		fmt.Fprintf(b, "%scase %s:\n%s\tscanDest = pq.Array(&v)\n", indent, strings.Join(arrCases, ", "), indent)
@@ -1294,8 +1297,7 @@ func writeSingleColHelper(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, met
 		fmt.Fprintf(b, "func %s[T any](ctx context.Context, q *Queries, %s%s, col %s) (T, error) {\n", fnName, dbParam, argDecl, colIface)
 		b.WriteString("\tvar zero T\n")
 		argPass := writeUnpackParamsArg(b, opts, paramsType)
-		b.WriteString("\tc := sqlc.ExtractSelectCol(col)\n")
-		fmt.Fprintf(b, "\tqueryStr, queryArgs, _, err := %s(%s, []%s{c})\n", fnBuild, argPass, colType)
+		fmt.Fprintf(b, "\tqueryStr, queryArgs, _, err := %s(%s, []%s{col})\n", fnBuild, argPass, colType)
 		fmt.Fprintf(b, "\tif err != nil {\n\t\treturn zero, %s\n\t}\n", errRet)
 		fmt.Fprintf(b, "\trow := %s.%s(ctx, queryStr, queryArgs...)\n", dbRecv, queryRowMethod)
 		b.WriteString("\tvar v T\n")
@@ -1308,8 +1310,7 @@ func writeSingleColHelper(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, met
 	fmt.Fprintf(b, "// %s selects a single typed column from %s and returns all values directly.\n", fnName, qName)
 	fmt.Fprintf(b, "func %s[T any](ctx context.Context, q *Queries, %s%s, col %s) ([]T, error) {\n", fnName, dbParam, argDecl, colIface)
 	argPass := writeUnpackParamsArg(b, opts, paramsType)
-	b.WriteString("\tc := sqlc.ExtractSelectCol(col)\n")
-	fmt.Fprintf(b, "\tqueryStr, queryArgs, _, err := %s(%s, []%s{c})\n", fnBuild, argPass, colType)
+	fmt.Fprintf(b, "\tqueryStr, queryArgs, _, err := %s(%s, []%s{col})\n", fnBuild, argPass, colType)
 	fmt.Fprintf(b, "\tif err != nil {\n\t\treturn nil, %s\n\t}\n", errRet)
 	fmt.Fprintf(b, "\trows, err := %s.%s(ctx, queryStr, queryArgs...)\n", dbRecv, queryMethod)
 	fmt.Fprintf(b, "\tif err != nil {\n\t\treturn nil, %s\n\t}\n", errRet)
