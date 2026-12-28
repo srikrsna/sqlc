@@ -199,6 +199,9 @@ func collectQueryImports(aq *AnalyzedQuery, opts *Options, imps map[string]strin
 	}
 	for _, sc := range aq.SelectCols {
 		addTypeImports(sc.Type, imps)
+		if sc.EmbedGroup != nil {
+			addTypeImports(sc.ModelFieldType, imps)
+		}
 	}
 	for _, slot := range aq.FilterSlots {
 		for _, st := range slot.Tables {
@@ -411,6 +414,11 @@ func initNamespaceUsed(hasFilter bool) map[string]bool {
 		used["Not"] = true
 		used["True"] = true
 		used["False"] = true
+		used["TupleGt"] = true
+		used["TupleGte"] = true
+		used["TupleLt"] = true
+		used["TupleLte"] = true
+		used["Paginate"] = true
 	}
 	return used
 }
@@ -435,6 +443,8 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 		mainTables = primarySlot.Tables
 	} else if len(aq.OrderTables) > 0 {
 		mainTables = aq.OrderTables
+	} else if len(aq.OuterTables) > 0 {
+		mainTables = aq.OuterTables
 	}
 
 	multiTable := len(mainTables) > 1
@@ -494,12 +504,11 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 
 	if multiTable {
 		for _, st := range mainTables {
-			gName := uniqueNamespaceFieldName(StructName(st.Alias, opts), seenTop)
-			grp := tableGroupSpec{GoName: gName}
+			grp := tableGroupSpec{}
 			seenInGroup := map[string]bool{}
 			for i := range st.Columns {
 				col := &st.Columns[i]
-				fs := fieldSpec{GoName: uniqueNamespaceFieldName(col.GoName, seenInGroup)}
+				fs := fieldSpec{GoName: col.GoName}
 				if primarySlot != nil {
 					fs.FilterCol = col
 					fs.FilterScope = qScope
@@ -514,9 +523,15 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 					fs.SelectScope = qScope
 					matchedSelect[sc.Index] = true
 				}
-				grp.Fields = append(grp.Fields, fs)
+				if fs.FilterCol != nil || fs.OrderCol != nil || fs.SelectCol != nil || fs.UpdateCol != nil {
+					fs.GoName = uniqueNamespaceFieldName(fs.GoName, seenInGroup)
+					grp.Fields = append(grp.Fields, fs)
+				}
 			}
-			groups = append(groups, grp)
+			if len(grp.Fields) > 0 {
+				grp.GoName = uniqueNamespaceFieldName(StructName(st.Alias, opts), seenTop)
+				groups = append(groups, grp)
+			}
 		}
 
 		if aq.Directives.Select {
@@ -1187,38 +1202,181 @@ func writeMainMethod(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, methodNa
 	}
 }
 
+type nullableScanSpec struct {
+	varName    string
+	varType    string
+	scanDest   string
+	nonNull    string
+	assignStmt string
+}
+
+func hasValidFieldNullType(ti TypeInfo) bool {
+	ft := ti.FieldGoType
+	if strings.HasPrefix(ft, "sql.Null") || ft == "uuid.NullUUID" || ft == "pqtype.NullRawMessage" {
+		return true
+	}
+	if ti.Kind == KindEnum && ti.Nullable && !strings.HasPrefix(ft, "*") {
+		return true
+	}
+	switch ft {
+	case "pgtype.Text", "pgtype.Int2", "pgtype.Int4", "pgtype.Int8",
+		"pgtype.Float4", "pgtype.Float8", "pgtype.Bool", "pgtype.Numeric",
+		"pgtype.Date", "pgtype.Time", "pgtype.Timestamp", "pgtype.Timestamptz",
+		"pgtype.UUID", "pgtype.Interval":
+		return true
+	}
+	return false
+}
+
+func makeNullableScanSpec(varName, embVar, fieldName string, ti TypeInfo) nullableScanSpec {
+	ft := ti.FieldGoType
+	switch {
+	case hasValidFieldNullType(ti):
+		return nullableScanSpec{
+			varName:    varName,
+			varType:    ft,
+			scanDest:   "&" + varName,
+			nonNull:    varName + ".Valid",
+			assignStmt: fmt.Sprintf("%s.%s = %s", embVar, fieldName, varName),
+		}
+	case ti.NeedsPQArray:
+		if strings.HasPrefix(ft, "*") {
+			sliceType := strings.TrimPrefix(ft, "*")
+			return nullableScanSpec{
+				varName:    varName,
+				varType:    sliceType,
+				scanDest:   "pq.Array(&" + varName + ")",
+				nonNull:    varName + " != nil",
+				assignStmt: fmt.Sprintf("if %s != nil {\n\t%s.%s = &%s\n}", varName, embVar, fieldName, varName),
+			}
+		}
+		return nullableScanSpec{
+			varName:    varName,
+			varType:    ft,
+			scanDest:   "pq.Array(&" + varName + ")",
+			nonNull:    varName + " != nil",
+			assignStmt: fmt.Sprintf("%s.%s = %s", embVar, fieldName, varName),
+		}
+	case ft == "json.RawMessage":
+		return nullableScanSpec{
+			varName:    varName,
+			varType:    "[]byte",
+			scanDest:   "&" + varName,
+			nonNull:    varName + " != nil",
+			assignStmt: fmt.Sprintf("%s.%s = %s", embVar, fieldName, varName),
+		}
+	case strings.HasPrefix(ft, "*") || ft == "interface{}" || ft == "any":
+		return nullableScanSpec{
+			varName:    varName,
+			varType:    ft,
+			scanDest:   "&" + varName,
+			nonNull:    varName + " != nil",
+			assignStmt: fmt.Sprintf("%s.%s = %s", embVar, fieldName, varName),
+		}
+	case ft == "[]byte" || ti.IsArray:
+		return nullableScanSpec{
+			varName:    varName,
+			varType:    ft,
+			scanDest:   "&" + varName,
+			nonNull:    varName + " != nil",
+			assignStmt: fmt.Sprintf("%s.%s = %s", embVar, fieldName, varName),
+		}
+	default:
+		return nullableScanSpec{
+			varName:    varName,
+			varType:    "*" + ft,
+			scanDest:   "&" + varName,
+			nonNull:    varName + " != nil",
+			assignStmt: fmt.Sprintf("if %s != nil {\n\t%s.%s = *%s\n}", varName, embVar, fieldName, varName),
+		}
+	}
+}
+
 func writeScanRow(b *bytes.Buffer, aq *AnalyzedQuery, scannerVar, itemVar, qName string, isOne bool) {
 	indent := "\t"
 	if !isOne {
 		indent = "\t\t"
 	}
+
+	var nullableGroups []*EmbedGroup
+	nullableSpecs := map[int]nullableScanSpec{}
+	groupSpecs := map[int][]nullableScanSpec{}
+	for _, eg := range aq.EmbedGroups {
+		if !eg.Nullable || len(eg.ColIndices) == 0 {
+			continue
+		}
+		nullableGroups = append(nullableGroups, eg)
+		embVar := fmt.Sprintf("_emb%d", eg.Index)
+		specs := make([]nullableScanSpec, 0, len(eg.ColIndices))
+		for k, colIdx := range eg.ColIndices {
+			sc := aq.SelectCols[colIdx]
+			varName := fmt.Sprintf("_e%dc%d", eg.Index, k)
+			spec := makeNullableScanSpec(varName, embVar, sc.EmbedFieldName, sc.ModelFieldType)
+			nullableSpecs[colIdx] = spec
+			specs = append(specs, spec)
+		}
+		groupSpecs[eg.Index] = specs
+	}
+
+	// Declare local nullable scan variables for any OUTER JOIN embedded models.
+	for _, eg := range nullableGroups {
+		for _, spec := range groupSpecs[eg.Index] {
+			fmt.Fprintf(b, "%svar %s %s\n", indent, spec.varName, spec.varType)
+		}
+	}
+
+	destFor := func(sc SelectColumn) string {
+		if spec, ok := nullableSpecs[sc.Index]; ok {
+			return spec.scanDest
+		}
+		return scanDestExpr(itemVar, sc)
+	}
+
 	if !aq.Directives.Select {
 		dests := make([]string, len(aq.SelectCols))
 		for i, sc := range aq.SelectCols {
-			dests[i] = scanDestExpr(itemVar, sc)
+			dests[i] = destFor(sc)
 		}
 		fmt.Fprintf(b, "%serr = %s.Scan(%s)\n", indent, scannerVar, strings.Join(dests, ", "))
-		return
+	} else {
+		fmt.Fprintf(b, "%sif len(selCols) == 0 {\n", indent)
+		dests := make([]string, len(aq.SelectCols))
+		for i, sc := range aq.SelectCols {
+			dests[i] = destFor(sc)
+		}
+		fmt.Fprintf(b, "%s\terr = %s.Scan(%s)\n", indent, scannerVar, strings.Join(dests, ", "))
+		fmt.Fprintf(b, "%s} else {\n", indent)
+		fmt.Fprintf(b, "%s\tdest := make([]any, len(selCols))\n", indent)
+		fmt.Fprintf(b, "%s\tfor idx, col := range selCols {\n", indent)
+		fmt.Fprintf(b, "%s\t\tswitch sqlc.ColID(col) {\n", indent)
+		colConstPrefix := lowerFirst(qName) + "Col"
+		for _, sc := range aq.SelectCols {
+			fmt.Fprintf(b, "%s\t\tcase %s%s:\n%s\t\t\tdest[idx] = %s\n", indent, colConstPrefix, sc.GoName, indent, destFor(sc))
+		}
+		fmt.Fprintf(b, "%s\t\t}\n", indent)
+		fmt.Fprintf(b, "%s\t}\n", indent)
+		fmt.Fprintf(b, "%s\terr = %s.Scan(dest...)\n", indent, scannerVar)
+		fmt.Fprintf(b, "%s}\n", indent)
 	}
 
-	fmt.Fprintf(b, "%sif len(selCols) == 0 {\n", indent)
-	dests := make([]string, len(aq.SelectCols))
-	for i, sc := range aq.SelectCols {
-		dests[i] = scanDestExpr(itemVar, sc)
+	// Hydrate each nullable embedded struct only if at least one column scanned non-null.
+	for _, eg := range nullableGroups {
+		specs := groupSpecs[eg.Index]
+		checks := make([]string, len(specs))
+		for k, spec := range specs {
+			checks[k] = spec.nonNull
+		}
+		embVar := fmt.Sprintf("_emb%d", eg.Index)
+		fmt.Fprintf(b, "%sif err == nil && (%s) {\n", indent, strings.Join(checks, " || "))
+		fmt.Fprintf(b, "%s\tvar %s %s\n", indent, embVar, eg.ModelType)
+		for _, spec := range specs {
+			for _, line := range strings.Split(spec.assignStmt, "\n") {
+				fmt.Fprintf(b, "%s\t%s\n", indent, line)
+			}
+		}
+		fmt.Fprintf(b, "%s\t%s.%s = &%s\n", indent, itemVar, eg.FieldName, embVar)
+		fmt.Fprintf(b, "%s}\n", indent)
 	}
-	fmt.Fprintf(b, "%s\terr = %s.Scan(%s)\n", indent, scannerVar, strings.Join(dests, ", "))
-	fmt.Fprintf(b, "%s} else {\n", indent)
-	fmt.Fprintf(b, "%s\tdest := make([]any, len(selCols))\n", indent)
-	fmt.Fprintf(b, "%s\tfor idx, col := range selCols {\n", indent)
-	fmt.Fprintf(b, "%s\t\tswitch sqlc.ColID(col) {\n", indent)
-	colConstPrefix := lowerFirst(qName) + "Col"
-	for _, sc := range aq.SelectCols {
-		fmt.Fprintf(b, "%s\t\tcase %s%s:\n%s\t\t\tdest[idx] = %s\n", indent, colConstPrefix, sc.GoName, indent, scanDestExpr(itemVar, sc))
-	}
-	fmt.Fprintf(b, "%s\t\t}\n", indent)
-	fmt.Fprintf(b, "%s\t}\n", indent)
-	fmt.Fprintf(b, "%s\terr = %s.Scan(dest...)\n", indent, scannerVar)
-	fmt.Fprintf(b, "%s}\n", indent)
 }
 
 func scanDestExpr(itemVar string, sc SelectColumn) string {
@@ -1226,7 +1384,11 @@ func scanDestExpr(itemVar string, sc SelectColumn) string {
 	if sc.FieldPath != "" {
 		target = "&" + itemVar + "." + sc.FieldPath
 	}
-	if sc.Type.NeedsPQArray {
+	needsPQ := sc.Type.NeedsPQArray
+	if sc.EmbedGroup != nil {
+		needsPQ = sc.ModelFieldType.NeedsPQArray
+	}
+	if needsPQ {
 		return "pq.Array(" + target + ")"
 	}
 	return target

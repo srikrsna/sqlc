@@ -172,6 +172,123 @@ func TestRuntimeTupleComparisons(t *testing.T) {
 	}
 }
 
+func TestRuntimePaginate(t *testing.T) {
+	var comb sqlc.Combinators[testScope]
+	id := sqlc.NewText[testScope]("id")
+	score := sqlc.NewOrdered[testScope, int64]("score")
+	type nullableScore struct {
+		sqlc.OrderedOps[testScope, int64]
+		sqlc.NullOps[testScope]
+	}
+	optScore := nullableScore{
+		OrderedOps: sqlc.NewOrdered[testScope, int64]("opt_score"),
+		NullOps:    sqlc.NewNull[testScope]("opt_score"),
+	}
+	v10 := int64(10)
+
+	tests := []struct {
+		name     string
+		pred     sqlc.Filter[testScope]
+		wantSQL  string
+		wantArgs []any
+	}{
+		{
+			name:    "Empty",
+			pred:    sqlc.Paginate[testScope](),
+			wantSQL: "(TRUE)",
+		},
+		{
+			name:     "AllAscTuple",
+			pred:     comb.Paginate(sqlc.PageAsc(score, int64(10)), sqlc.PageAsc(id, "a")),
+			wantSQL:  "((score, id) > ($1, $2))",
+			wantArgs: []any{int64(10), "a"},
+		},
+		{
+			name:     "AllDescTuple",
+			pred:     sqlc.Paginate(sqlc.PageDesc(score, int64(10)), sqlc.PageDesc(id, "a")),
+			wantSQL:  "((score, id) < ($1, $2))",
+			wantArgs: []any{int64(10), "a"},
+		},
+		{
+			name:     "MixedDescAsc",
+			pred:     sqlc.Paginate(sqlc.Page(score, int64(10), sqlc.Desc), sqlc.Page(id, "a", sqlc.Asc)),
+			wantSQL:  "((score < $1) OR ((score = $2) AND (id > $3)))",
+			wantArgs: []any{int64(10), int64(10), "a"},
+		},
+		{
+			name:     "ThreeColumnMixed",
+			pred:     sqlc.Paginate(sqlc.PageAsc(score, int64(1)), sqlc.PageDesc(score, int64(2)), sqlc.PageAsc(id, "x")),
+			wantSQL:  "((score > $1) OR ((score = $2) AND (score < $3)) OR ((score = $4) AND (score = $5) AND (id > $6)))",
+			wantArgs: []any{int64(1), int64(1), int64(2), int64(1), int64(2), "x"},
+		},
+		{
+			name:     "NullableAscNonNull",
+			pred:     sqlc.Paginate(sqlc.PageNull(optScore, &v10, sqlc.Asc), sqlc.PageAsc(id, "a")),
+			wantSQL:  "(((opt_score > $1) OR (opt_score IS NULL)) OR ((opt_score = $2) AND (id > $3)))",
+			wantArgs: []any{int64(10), int64(10), "a"},
+		},
+		{
+			name:     "NullableAscNil",
+			pred:     sqlc.Paginate(sqlc.PageNull(optScore, (*int64)(nil), sqlc.Asc), sqlc.PageAsc(id, "a")),
+			wantSQL:  "((opt_score IS NULL) AND (id > $1))",
+			wantArgs: []any{"a"},
+		},
+		{
+			name:    "NullableAscNilSingle",
+			pred:    sqlc.Paginate(sqlc.PageNull(optScore, (*int64)(nil), sqlc.Asc)),
+			wantSQL: "(FALSE)",
+		},
+		{
+			name:     "NullableDescNonNull",
+			pred:     sqlc.Paginate(sqlc.PageNull(optScore, &v10, sqlc.Desc), sqlc.PageAsc(id, "a")),
+			wantSQL:  "((opt_score < $1) OR ((opt_score = $2) AND (id > $3)))",
+			wantArgs: []any{int64(10), int64(10), "a"},
+		},
+		{
+			name:     "NullableDescNil",
+			pred:     sqlc.Paginate(sqlc.PageNull(optScore, (*int64)(nil), sqlc.Desc), sqlc.PageAsc(id, "a")),
+			wantSQL:  "((opt_score IS NOT NULL) OR ((opt_score IS NULL) AND (id > $1)))",
+			wantArgs: []any{"a"},
+		},
+		{
+			name:     "NullableAscNullsFirstNil",
+			pred:     sqlc.Paginate(sqlc.PageNull(optScore, (*int64)(nil), sqlc.AscNullsFirst), sqlc.PageAsc(id, "a")),
+			wantSQL:  "((opt_score IS NOT NULL) OR ((opt_score IS NULL) AND (id > $1)))",
+			wantArgs: []any{"a"},
+		},
+		{
+			name:     "NullableDescNullsLastNonNull",
+			pred:     sqlc.Paginate(sqlc.PageNull(optScore, &v10, sqlc.DescNullsLast), sqlc.PageAsc(id, "a")),
+			wantSQL:  "(((opt_score < $1) OR (opt_score IS NULL)) OR ((opt_score = $2) AND (id > $3)))",
+			wantArgs: []any{int64(10), int64(10), "a"},
+		},
+		{
+			name:    "ZeroTokenFailsClosed",
+			pred:    sqlc.Paginate(sqlc.PageAsc(score, int64(1)), sqlc.PageToken[testScope]{}),
+			wantSQL: "FALSE",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			da := sqlc.NewArgs()
+			got := sqlc.BuildWhere(tc.pred, da.Add)
+			if got != tc.wantSQL {
+				t.Fatalf("got SQL %q, want %q", got, tc.wantSQL)
+			}
+			args := da.Values()
+			if len(args) != len(tc.wantArgs) {
+				t.Fatalf("got args %#v, want %#v", args, tc.wantArgs)
+			}
+			for i := range args {
+				if args[i] != tc.wantArgs[i] {
+					t.Fatalf("arg[%d] = %#v, want %#v", i, args[i], tc.wantArgs[i])
+				}
+			}
+		})
+	}
+}
+
 func TestRuntimeSelectOrderSet(t *testing.T) {
 	exprs := [...]string{
 		colID:   "id",
@@ -247,5 +364,71 @@ func TestRuntimeSelectOrderSet(t *testing.T) {
 	}
 	if len(da.Values()) != 3 || da.Values()[0] != "second" || da.Values()[1] != int64(5) || da.Values()[2] != "old" {
 		t.Fatalf("unexpected set args: %#v", da.Values())
+	}
+}
+
+func TestRuntimeOrderDir(t *testing.T) {
+	ord := sqlc.NewOrder[testScope]("created_at")
+
+	tests := []struct {
+		name      string
+		dir       sqlc.OrderDir
+		wantSQL   string
+		wantOrder sqlc.Order[testScope]
+	}{
+		{
+			name:      "Asc",
+			dir:       sqlc.Asc,
+			wantSQL:   " ORDER BY created_at ASC ",
+			wantOrder: ord.Asc(),
+		},
+		{
+			name:      "Desc",
+			dir:       sqlc.Desc,
+			wantSQL:   " ORDER BY created_at DESC ",
+			wantOrder: ord.Desc(),
+		},
+		{
+			name:      "AscNullsFirst",
+			dir:       sqlc.AscNullsFirst,
+			wantSQL:   " ORDER BY created_at ASC NULLS FIRST ",
+			wantOrder: ord.AscNullsFirst(),
+		},
+		{
+			name:      "AscNullsLast",
+			dir:       sqlc.AscNullsLast,
+			wantSQL:   " ORDER BY created_at ASC NULLS LAST ",
+			wantOrder: ord.AscNullsLast(),
+		},
+		{
+			name:      "DescNullsFirst",
+			dir:       sqlc.DescNullsFirst,
+			wantSQL:   " ORDER BY created_at DESC NULLS FIRST ",
+			wantOrder: ord.DescNullsFirst(),
+		},
+		{
+			name:      "DescNullsLast",
+			dir:       sqlc.DescNullsLast,
+			wantSQL:   " ORDER BY created_at DESC NULLS LAST ",
+			wantOrder: ord.DescNullsLast(),
+		},
+		{
+			name:      "UnknownDefaultsToAsc",
+			dir:       sqlc.OrderDir(99),
+			wantSQL:   " ORDER BY created_at ASC ",
+			wantOrder: ord.Asc(),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ord.Order(tc.dir)
+			if got != tc.wantOrder {
+				t.Fatalf("ord.Order(%d) = %#v, want %#v", tc.dir, got, tc.wantOrder)
+			}
+			if sqlStr := sqlc.AssembleOrder([]sqlc.Order[testScope]{got}, ""); sqlStr != tc.wantSQL {
+				t.Fatalf("AssembleOrder = %q, want %q", sqlStr, tc.wantSQL)
+			}
+		})
 	}
 }

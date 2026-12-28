@@ -9,6 +9,7 @@ import (
 
 	pg_query "github.com/pganalyze/pg_query_go/v6"
 	"github.com/sqlc-dev/plugin-sdk-go/plugin"
+	"github.com/sqlc-dev/plugin-sdk-go/sdk"
 )
 
 // AnalyzedQuery is the fully resolved intermediate representation of a dynamic query.
@@ -22,8 +23,12 @@ type AnalyzedQuery struct {
 	ReturnIsModel    bool   // true when ReturnType reuses a table model struct from models.go
 	ReturnIsPointer  bool
 	RowFields        []RowField // fields to emit for custom <QueryName>Row structs (when !ReturnIsModel)
+	EmbedGroups      []*EmbedGroup
 	SelectCols       []SelectColumn
 	DefaultSelectSQL string
+
+	// Outermost FROM/JOIN scope tables (used for multi-table grouping and embed nullability).
+	OuterTables []*ScopeTable
 
 	// Dynamic filter slots (ordered by first appearance in SQL).
 	FilterSlots []*FilterSlot
@@ -63,15 +68,27 @@ type RowField struct {
 	Type string
 }
 
+type EmbedGroup struct {
+	Index      int    // 0-based embed group index
+	FieldName  string // Field name on <QueryName>Row (e.g. "ChangeRequest", "ChangeRequest_2")
+	ModelType  string // Model struct Go type name (e.g. "ChangeRequest")
+	Nullable   bool   // true when embed comes from a nullable OUTER JOIN side
+	TableAlias string // SQL table alias if known (e.g. "cr")
+	ColIndices []int  // Indices into AnalyzedQuery.SelectCols belonging to this embed group
+}
+
 type SelectColumn struct {
-	Index       int
-	GoName      string // Field name in Go (e.g. "ID", "RecipientEmail", "ChangeRequestID")
-	FieldPath   string // Struct field path for Scan (e.g. "ID" or "Credential.ID" if embedded)
-	SQLExpr     string // Exact SQL expression from SELECT/RETURNING target list
-	DBName      string // Output column alias/name
-	SourceTable string // Table alias or name if simple column ref
-	SourceCol   string // Original column name if simple column ref
-	Type        TypeInfo
+	Index          int
+	GoName         string      // Field name in Go (e.g. "ID", "RecipientEmail", "ChangeRequestID")
+	FieldPath      string      // Struct field path for Scan (e.g. "ID" or "Credential.ID" if embedded)
+	EmbedGroup     *EmbedGroup // non-nil when this column belongs to an embedded model struct
+	EmbedFieldName string      // Field name on the embedded model struct (e.g. "ID", "CreateTime")
+	ModelFieldType TypeInfo    // Resolved TypeInfo of the model struct field (catalog nullability)
+	SQLExpr        string      // Exact SQL expression from SELECT/RETURNING target list
+	DBName         string      // Output column alias/name
+	SourceTable    string      // Table alias or name if simple column ref
+	SourceCol      string      // Original column name if simple column ref
+	Type           TypeInfo
 }
 
 type OrderColumn struct {
@@ -106,6 +123,7 @@ type ScopeTable struct {
 	Alias     string // explicit alias or table/CTE name
 	TableName string // underlying table or CTE name
 	IsAliased bool
+	Nullable  bool // true when table comes from the nullable side of LEFT/RIGHT/FULL JOIN
 	Columns   []ScopeColumn
 }
 
@@ -225,6 +243,7 @@ func AnalyzeQuery(query *plugin.Query, cat *CatalogIndex, opts *Options) (*Analy
 	if err != nil {
 		return nil, err
 	}
+	aq.OuterTables = outerTables
 	aq.FilterSlots = w.slots
 
 	// If no header directive and no boolean-position filter arg was actually found,
@@ -253,7 +272,7 @@ func AnalyzeQuery(query *plugin.Query, cat *CatalogIndex, opts *Options) (*Analy
 	}
 
 	// 2. Resolve return type (needed for all row-returning queries, even if only filtering/ordering).
-	if err := resolveReturnType(aq, cat, opts, rootStmt, sqlText, tokens); err != nil {
+	if err := resolveReturnType(aq, cat, opts, rootStmt, outerTables, sqlText, tokens); err != nil {
 		return nil, err
 	}
 
@@ -790,6 +809,7 @@ func markScopeTablesNullable(in []*ScopeTable) []*ScopeTable {
 			Alias:     st.Alias,
 			TableName: st.TableName,
 			IsAliased: st.IsAliased,
+			Nullable:  true,
 			Columns:   make([]ScopeColumn, len(st.Columns)),
 		}
 		for j, col := range st.Columns {
@@ -809,6 +829,7 @@ func qualifyScopeTables(in []*ScopeTable) []*ScopeTable {
 			Alias:     st.Alias,
 			TableName: st.TableName,
 			IsAliased: st.IsAliased,
+			Nullable:  st.Nullable,
 			Columns:   make([]ScopeColumn, len(st.Columns)),
 		}
 		for j, col := range st.Columns {
@@ -1231,7 +1252,7 @@ func isBoolTypeName(tn *pg_query.TypeName) bool {
 	return last == "bool" || last == "boolean"
 }
 
-func resolveReturnType(aq *AnalyzedQuery, cat *CatalogIndex, opts *Options, rootStmt *pg_query.Node, sqlText string, tokens []*pg_query.ScanToken) error {
+func resolveReturnType(aq *AnalyzedQuery, cat *CatalogIndex, opts *Options, rootStmt *pg_query.Node, outerTables []*ScopeTable, sqlText string, tokens []*pg_query.ScanToken) error {
 	cmd := aq.Query.GetCmd()
 	if cmd != ":one" && cmd != ":many" {
 		aq.ReturnKind = ReturnNone
@@ -1308,7 +1329,7 @@ func resolveReturnType(aq *AnalyzedQuery, cat *CatalogIndex, opts *Options, root
 	aq.ReturnType = aq.Query.GetName() + "Row"
 	usedGoNames := map[string]bool{}
 	seenBase := map[string]int{}
-	embedIdx := map[string]int{} // tracks total columns seen per embed_table (handles repeated embeds)
+	embedInstances := map[string]int{} // tracks how many full embed groups seen per embed_table
 
 	nextUniqueGoName := func(base string) string {
 		seenBase[base]++
@@ -1326,59 +1347,131 @@ func resolveReturnType(aq *AnalyzedQuery, cat *CatalogIndex, opts *Options, root
 		return name
 	}
 
-	for i, c := range cols {
-		ti := cat.ResolveColumnType(c, opts)
-		expr := ""
-		if i < len(targetExprs) {
-			expr = targetExprs[i]
-		} else {
-			expr = quotePGIdent(ColumnName(c, i))
-		}
-		srcTbl, srcCol := targetSourceRef(targetNodes, i)
-
+	targetIdx := 0
+	for i := 0; i < len(cols); i++ {
+		c := cols[i]
 		if emb := c.GetEmbedTable(); emb != nil {
 			ms := cat.FindModel(emb)
 			if ms != nil && len(ms.Fields) > 0 {
-				embKey := emb.GetSchema() + "." + emb.GetName()
-				count := embedIdx[embKey]
-				embedIdx[embKey] = count + 1
-				subIdx := count % len(ms.Fields)
-				instance := count / len(ms.Fields)
-				mf := ms.Fields[subIdx]
+				expanded := isExpandedEmbedGroup(cols, i, emb, ms, cat.DefaultSchema)
+
+				embSchema := emb.GetSchema()
+				if embSchema == "" {
+					embSchema = cat.DefaultSchema
+				}
+				embKey := embSchema + "." + emb.GetName()
+				instance := embedInstances[embKey]
+				embedInstances[embKey] = instance + 1
 
 				embedStructField := ms.Name
 				if instance > 0 {
 					embedStructField = fmt.Sprintf("%s_%d", ms.Name, instance+1)
 				}
-				if subIdx == 0 {
-					aq.RowFields = append(aq.RowFields, RowField{
-						Name: embedStructField,
-						Type: ms.Name,
+
+				tableAlias := ""
+				for k := range ms.Fields {
+					if tbl, _ := targetSourceRef(targetNodes, targetIdx+k); tbl != "" {
+						tableAlias = tbl
+						break
+					}
+				}
+
+				var expandedCols []*plugin.Column
+				if expanded {
+					expandedCols = cols[i : i+len(ms.Fields)]
+				}
+				nullable := isEmbedGroupNullable(expandedCols, ms, emb.GetName(), tableAlias, outerTables)
+
+				eg := &EmbedGroup{
+					Index:      len(aq.EmbedGroups),
+					FieldName:  embedStructField,
+					ModelType:  ms.Name,
+					Nullable:   nullable,
+					TableAlias: tableAlias,
+					ColIndices: make([]int, 0, len(ms.Fields)),
+				}
+				aq.EmbedGroups = append(aq.EmbedGroups, eg)
+
+				rowType := ms.Name
+				if nullable {
+					rowType = "*" + ms.Name
+				}
+				aq.RowFields = append(aq.RowFields, RowField{
+					Name: embedStructField,
+					Type: rowType,
+				})
+
+				for k, mf := range ms.Fields {
+					tIdx := targetIdx + k
+					selIdx := len(aq.SelectCols)
+					var qc *plugin.Column
+					if expanded {
+						qc = cols[i+k]
+					}
+					expr := ""
+					if tIdx < len(targetExprs) {
+						expr = targetExprs[tIdx]
+					} else {
+						expr = quotePGIdent(mf.DBName)
+					}
+					srcTbl, _ := targetSourceRef(targetNodes, tIdx)
+					if srcTbl == "" {
+						srcTbl = tableAlias
+					}
+
+					modelTI := cat.ResolveColumnType(mf.Column, opts)
+					var selTI TypeInfo
+					if nullable {
+						selTI = resolveNullableQueryColumnType(cat, qc, mf.Column, opts)
+					} else if expanded {
+						selTI = cat.ResolveColumnType(qc, opts)
+					} else {
+						selTI = modelTI
+					}
+
+					goName := nextUniqueGoName(embedStructField + mf.Name)
+					eg.ColIndices = append(eg.ColIndices, selIdx)
+					aq.SelectCols = append(aq.SelectCols, SelectColumn{
+						Index:          selIdx,
+						GoName:         goName,
+						FieldPath:      embedStructField + "." + mf.Name,
+						EmbedGroup:     eg,
+						EmbedFieldName: mf.Name,
+						ModelFieldType: modelTI,
+						SQLExpr:        expr,
+						DBName:         mf.DBName,
+						SourceTable:    srcTbl,
+						SourceCol:      mf.DBName,
+						Type:           selTI,
 					})
 				}
-				goName := nextUniqueGoName(embedStructField + mf.Name)
-				aq.SelectCols = append(aq.SelectCols, SelectColumn{
-					Index:       i,
-					GoName:      goName,
-					FieldPath:   embedStructField + "." + mf.Name,
-					SQLExpr:     expr,
-					DBName:      mf.DBName,
-					SourceTable: srcTbl,
-					SourceCol:   mf.DBName,
-					Type:        ti,
-				})
+				targetIdx += len(ms.Fields)
+				if expanded {
+					i += len(ms.Fields) - 1
+				}
 				continue
 			}
 		}
 
-		colName := ColumnName(c, i)
+		ti := cat.ResolveColumnType(c, opts)
+		selIdx := len(aq.SelectCols)
+		expr := ""
+		if targetIdx < len(targetExprs) {
+			expr = targetExprs[targetIdx]
+		} else {
+			expr = quotePGIdent(ColumnName(c, selIdx))
+		}
+		srcTbl, srcCol := targetSourceRef(targetNodes, targetIdx)
+		targetIdx++
+
+		colName := ColumnName(c, selIdx)
 		fieldName := nextUniqueGoName(StructName(colName, opts))
 		aq.RowFields = append(aq.RowFields, RowField{
 			Name: fieldName,
 			Type: ti.FieldGoType,
 		})
 		aq.SelectCols = append(aq.SelectCols, SelectColumn{
-			Index:       i,
+			Index:       selIdx,
 			GoName:      fieldName,
 			FieldPath:   fieldName,
 			SQLExpr:     expr,
@@ -1389,6 +1482,83 @@ func resolveReturnType(aq *AnalyzedQuery, cat *CatalogIndex, opts *Options, root
 		})
 	}
 	return nil
+}
+
+// isExpandedEmbedGroup returns true when cols[start:] already contains one plugin.Column
+// per model field (synthetic test fixtures), as opposed to sqlc's standard single
+// EmbedTable placeholder column per sqlc.embed(alias).
+func isExpandedEmbedGroup(cols []*plugin.Column, start int, emb *plugin.Identifier, ms *ModelStruct, defaultSchema string) bool {
+	if len(ms.Fields) == 0 || start+len(ms.Fields) > len(cols) {
+		return false
+	}
+	for k, mf := range ms.Fields {
+		c := cols[start+k]
+		if !sdk.SameTableName(c.GetEmbedTable(), emb, defaultSchema) {
+			return false
+		}
+		if c.GetType() == nil || c.GetType().GetName() == "" {
+			return false
+		}
+		if c.GetName() != mf.DBName {
+			return false
+		}
+	}
+	return true
+}
+
+func isEmbedGroupNullable(expandedCols []*plugin.Column, ms *ModelStruct, tableName, tableAlias string, outerTables []*ScopeTable) bool {
+	// 1. Check outermost SQL AST JoinExpr nullability for this alias (or table name if unaliased).
+	if tableAlias != "" {
+		for _, st := range outerTables {
+			if st.Alias == tableAlias {
+				if st.Nullable {
+					return true
+				}
+				break
+			}
+		}
+	} else {
+		for _, st := range outerTables {
+			if st.TableName == tableName && st.Nullable {
+				return true
+			}
+		}
+	}
+
+	// 2. When per-column nullability metadata is present (expanded embed columns),
+	// also detect if any catalog NOT NULL non-array column became nullable in query.Columns.
+	for k, mf := range ms.Fields {
+		if k >= len(expandedCols) || mf.Column == nil {
+			continue
+		}
+		if mf.Column.GetNotNull() && !mf.Column.GetIsArray() && !expandedCols[k].GetNotNull() {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveNullableQueryColumnType(cat *CatalogIndex, qc, catalogCol *plugin.Column, opts *Options) TypeInfo {
+	src := qc
+	if src == nil || src.GetType() == nil || src.GetType().GetName() == "" {
+		src = catalogCol
+	}
+	if src == nil {
+		return TypeInfo{FieldGoType: "any", BaseGoType: "any", Kind: KindOther, Nullable: true}
+	}
+	tbl := src.GetTable()
+	if tbl == nil && catalogCol != nil {
+		tbl = catalogCol.GetTable()
+	}
+	return cat.ResolveColumnType(&plugin.Column{
+		Name:         src.GetName(),
+		NotNull:      false,
+		IsArray:      src.GetIsArray(),
+		ArrayDims:    src.GetArrayDims(),
+		Type:         src.GetType(),
+		Table:        tbl,
+		OriginalName: src.GetOriginalName(),
+	}, opts)
 }
 
 func analyzeSelect(aq *AnalyzedQuery, rootStmt *pg_query.Node, sqlText string, tokens []*pg_query.ScanToken) (textSpan, error) {

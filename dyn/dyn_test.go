@@ -279,14 +279,15 @@ func TestTypeResolutionAndModelMatching(t *testing.T) {
 		}
 	}
 
-	// Test override edge cases: *[]T vs []*T, integer normalization, array override ElemGoType.
+	// Test override edge cases: *[]T vs []*T, integer normalization, custom named array override (e.g. entity.Parent).
 	optsOv, err := dyn.ParseOptions(&plugin.GenerateRequest{
 		Catalog: cat,
 		PluginOptions: []byte(`{
 			"overrides": [
 				{"db_type":"integer","nullable":false,"go_type":"int"},
 				{"column":"widgets.parent","nullable":false,"go_type":"*[]string"},
-				{"column":"widgets.matrix","nullable":false,"go_type":"[]*string"}
+				{"column":"widgets.matrix","nullable":false,"go_type":"[]*string"},
+				{"column":"widgets.tags","nullable":false,"go_type":"github.com/calipy/app/entity.Parent"}
 			]
 		}`),
 	})
@@ -299,8 +300,12 @@ func TestTypeResolutionAndModelMatching(t *testing.T) {
 		t.Errorf("integer override: got %+v, want int/KindInt", ti)
 	}
 	parentCol := &plugin.Column{Name: "parent", NotNull: true, IsArray: true, ArrayDims: 1, Table: &plugin.Identifier{Name: "widgets"}, Type: &plugin.Identifier{Name: "text"}}
-	if ti := idxOv.ResolveColumnType(parentCol, optsOv); ti.FieldGoType != "*[]string" || ti.ElemGoType != "string" || ti.Kind != dyn.KindArray {
-		t.Errorf("parent *[]string override: got %+v, want FieldGoType=*[]string ElemGoType=string KindArray", ti)
+	if ti := idxOv.ResolveColumnType(parentCol, optsOv); ti.FieldGoType != "*[]string" || ti.ElemGoType != "string" || ti.Kind != dyn.KindArray || !ti.NeedsPQArray {
+		t.Errorf("parent *[]string override: got %+v, want FieldGoType=*[]string ElemGoType=string KindArray NeedsPQArray=true", ti)
+	}
+	tagsCol := &plugin.Column{Name: "tags", NotNull: true, IsArray: true, ArrayDims: 1, Table: &plugin.Identifier{Name: "widgets"}, Type: &plugin.Identifier{Name: "text"}}
+	if ti := idxOv.ResolveColumnType(tagsCol, optsOv); ti.FieldGoType != "entity.Parent" || ti.BaseGoType != "entity.Parent" || ti.ElemGoType != "string" || ti.Kind != dyn.KindArray || ti.NeedsPQArray {
+		t.Errorf("tags entity.Parent override: got %+v, want FieldGoType=entity.Parent ElemGoType=string KindArray NeedsPQArray=false", ti)
 	}
 	matrixCol := &plugin.Column{Name: "matrix", NotNull: true, IsArray: true, ArrayDims: 2, Table: &plugin.Identifier{Name: "widgets"}, Type: &plugin.Identifier{Name: "text"}}
 	if ti := idxOv.ResolveColumnType(matrixCol, optsOv); ti.FieldGoType != "[]*string" {
@@ -1450,6 +1455,22 @@ func TestGenericFilterHelper(t *testing.T) {
 	}
 	if !strings.Contains(qMixed, "(a.org_name < $2) OR ((a.org_name = $3) AND (c.id > $4))") || len(argsMixed) != 4 {
 		t.Fatalf("unexpected mixed cursor SQL=%s args=%#v", qMixed, argsMixed)
+	}
+
+	// Built-in sqlc.Paginate with OrderDir, mixed directions, and nullable columns.
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	qBuiltIn, argsBuiltIn, _, err := buildListCredentialsSQL(ListCredentialsParams{
+		Published: true,
+		Limit:     10,
+		Filter:    f.Paginate(sqlc.PageNull(f.ExpireTime, &now, sqlc.Asc), sqlc.PageAsc(f.ID, "crd_5")),
+		OrderBy:   []ListCredentialsOrder{f.ExpireTime.Order(sqlc.Asc), f.ID.Order(sqlc.Asc)},
+	}, nil)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !strings.Contains(qBuiltIn, "(((c.expire_time > $3) OR (c.expire_time IS NULL)) OR ((c.expire_time = $4) AND (c.id > $5)))") ||
+		!strings.Contains(qBuiltIn, "ORDER BY c.expire_time ASC, c.id ASC") || len(argsBuiltIn) != 5 {
+		t.Fatalf("unexpected built-in Paginate SQL=%s args=%#v", qBuiltIn, argsBuiltIn)
 	}
 
 	// Direct f.TupleLt without generic helper.

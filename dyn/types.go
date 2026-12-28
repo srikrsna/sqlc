@@ -244,14 +244,25 @@ func (idx *CatalogIndex) ResolveColumnType(col *plugin.Column, opts *Options) Ty
 		if isArr && dims <= 0 {
 			dims = 1
 		}
-		needsPQ := isArr && !opts.isPGX() && goTyp != "[]byte"
+		isGoSlice := strings.HasPrefix(baseTyp, "[]")
+		needsPQ := isArr && !opts.isPGX() && isGoSlice && goTyp != "[]byte"
 		if needsPQ {
 			imports = append(imports, "github.com/lib/pq")
 		}
 		if isArr {
 			elemGo := ""
-			if dims == 1 && strings.HasPrefix(baseTyp, "[]") {
-				elemGo = strings.TrimPrefix(baseTyp, "[]")
+			if dims == 1 {
+				if isGoSlice {
+					elemGo = strings.TrimPrefix(baseTyp, "[]")
+				} else {
+					// Custom named array type (e.g. entity.Parent implementing Valuer/Scanner):
+					// preserve 1D element operators (Contains, ContainsAll, Overlap) using the PG element Go type.
+					var elemImps []string
+					elemGo, _, _, elemImps, _ = idx.resolveScalarType(col, rawPGType, normPG, opts)
+					if elemGo != "" {
+						imports = append(imports, elemImps...)
+					}
+				}
 			}
 			kind := KindOther
 			if dims == 1 && elemGo != "" {

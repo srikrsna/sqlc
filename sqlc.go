@@ -298,19 +298,170 @@ func TupleLt[S any](vals ...TupleValue[S]) Filter[S] { return tupleCmp("<", vals
 // Empty or zero-value elements fail closed to FALSE.
 func TupleLte[S any](vals ...TupleValue[S]) Filter[S] { return tupleCmp("<=", vals) }
 
+// PageToken represents a single column and cursor value in keyset pagination.
+// Construct tokens via PageAsc, PageDesc, Page, or PageNull.
+type PageToken[Scope any] struct {
+	valid bool
+	bound TupleValue[Scope]
+	eq    Filter[Scope]
+	after Filter[Scope]
+	desc  bool
+	tuple bool
+}
+
+// PageAsc creates an ascending keyset pagination token for a non-null ordered column.
+func PageAsc[S, T any](col interface {
+	Eq(T) Filter[S]
+	Gt(T) Filter[S]
+	Bind(T) TupleValue[S]
+}, v T) PageToken[S] {
+	if col == nil {
+		return PageToken[S]{}
+	}
+	return PageToken[S]{
+		valid: true,
+		bound: col.Bind(v),
+		eq:    col.Eq(v),
+		after: col.Gt(v),
+		tuple: true,
+	}
+}
+
+// PageDesc creates a descending keyset pagination token for a non-null ordered column.
+func PageDesc[S, T any](col interface {
+	Eq(T) Filter[S]
+	Lt(T) Filter[S]
+	Bind(T) TupleValue[S]
+}, v T) PageToken[S] {
+	if col == nil {
+		return PageToken[S]{}
+	}
+	return PageToken[S]{
+		valid: true,
+		bound: col.Bind(v),
+		eq:    col.Eq(v),
+		after: col.Lt(v),
+		desc:  true,
+		tuple: true,
+	}
+}
+
+// Page creates a keyset pagination token in the given OrderDir for a non-null ordered column.
+func Page[S, T any](col interface {
+	Eq(T) Filter[S]
+	Gt(T) Filter[S]
+	Lt(T) Filter[S]
+	Bind(T) TupleValue[S]
+}, v T, dir OrderDir) PageToken[S] {
+	if dir == Desc || dir == DescNullsFirst || dir == DescNullsLast {
+		return PageDesc(col, v)
+	}
+	return PageAsc(col, v)
+}
+
+// PageNull creates a keyset pagination token for a nullable ordered column, matching
+// PostgreSQL's NULLS LAST (Asc, AscNullsLast, DescNullsLast) and NULLS FIRST
+// (Desc, DescNullsFirst, AscNullsFirst) ordering semantics.
+func PageNull[S, T any](col interface {
+	Eq(T) Filter[S]
+	Gt(T) Filter[S]
+	Lt(T) Filter[S]
+	IsNull() Filter[S]
+	IsNotNull() Filter[S]
+}, v *T, dir OrderDir) PageToken[S] {
+	if col == nil {
+		return PageToken[S]{}
+	}
+	desc := dir == Desc || dir == DescNullsFirst || dir == DescNullsLast
+	nullsFirst := dir == Desc || dir == DescNullsFirst || dir == AscNullsFirst
+	if v == nil {
+		if nullsFirst {
+			return PageToken[S]{valid: true, eq: col.IsNull(), after: col.IsNotNull(), desc: desc}
+		}
+		// NULLS LAST: nothing sorts after NULL; only subsequent tie-breaker tokens can advance.
+		return PageToken[S]{valid: true, eq: col.IsNull(), desc: desc}
+	}
+	val := *v
+	cmp := col.Gt(val)
+	if desc {
+		cmp = col.Lt(val)
+	}
+	if !nullsFirst {
+		cmp = Or(cmp, col.IsNull())
+	}
+	return PageToken[S]{valid: true, eq: col.Eq(val), after: cmp, desc: desc}
+}
+
+// Paginate builds a keyset pagination predicate from ordered cursor tokens.
+//
+// When all tokens are non-null and share the same direction (all ASC or all DESC),
+// Paginate emits a PostgreSQL row-constructor comparison ((c1, c2) > ($1, $2) or <)
+// so Postgres can perform a single composite B-tree index range scan.
+// Otherwise it emits the lexicographic OR/AND expansion (supporting mixed directions
+// and nullable columns).
+//
+// Returns True when no tokens are provided. Any zero-value/invalid token fails closed to FALSE.
+func Paginate[S any](tokens ...PageToken[S]) Filter[S] {
+	if len(tokens) == 0 {
+		return True[S]()
+	}
+	asc, desc, allTuple := 0, 0, true
+	for _, t := range tokens {
+		if !t.valid {
+			return Filter[S]{}
+		}
+		if !t.tuple {
+			allTuple = false
+		}
+		if t.desc {
+			desc++
+		} else {
+			asc++
+		}
+	}
+	if allTuple && (asc == 0 || desc == 0) {
+		vals := make([]TupleValue[S], len(tokens))
+		for i, t := range tokens {
+			vals[i] = t.bound
+		}
+		if asc > 0 {
+			return TupleGt(vals...)
+		}
+		return TupleLt(vals...)
+	}
+	branches := make([]Filter[S], 0, len(tokens))
+	prev := make([]Filter[S], 0, len(tokens))
+	for _, t := range tokens {
+		if t.after.valid {
+			if len(prev) == 0 {
+				branches = append(branches, t.after)
+			} else {
+				conj := make([]Filter[S], 0, len(prev)+1)
+				conj = append(conj, prev...)
+				conj = append(conj, t.after)
+				branches = append(branches, And(conj...))
+			}
+		}
+		prev = append(prev, t.eq)
+	}
+	return Or(branches...)
+}
+
 // Combinators is embedded into generated query Fields structs to provide
-// query-scoped boolean combinators (And, Or, Not, True, False) and tuple comparisons.
+// query-scoped boolean combinators (And, Or, Not, True, False), tuple comparisons,
+// and keyset pagination.
 type Combinators[S any] struct{}
 
-func (Combinators[S]) True() Filter[S]                          { return True[S]() }
-func (Combinators[S]) False() Filter[S]                         { return False[S]() }
-func (Combinators[S]) And(preds ...Filter[S]) Filter[S]         { return And(preds...) }
-func (Combinators[S]) Or(preds ...Filter[S]) Filter[S]          { return Or(preds...) }
-func (Combinators[S]) Not(pred Filter[S]) Filter[S]             { return Not(pred) }
-func (Combinators[S]) TupleGt(vals ...TupleValue[S]) Filter[S]  { return TupleGt(vals...) }
-func (Combinators[S]) TupleGte(vals ...TupleValue[S]) Filter[S] { return TupleGte(vals...) }
-func (Combinators[S]) TupleLt(vals ...TupleValue[S]) Filter[S]  { return TupleLt(vals...) }
-func (Combinators[S]) TupleLte(vals ...TupleValue[S]) Filter[S] { return TupleLte(vals...) }
+func (Combinators[S]) True() Filter[S]                           { return True[S]() }
+func (Combinators[S]) False() Filter[S]                          { return False[S]() }
+func (Combinators[S]) And(preds ...Filter[S]) Filter[S]          { return And(preds...) }
+func (Combinators[S]) Or(preds ...Filter[S]) Filter[S]           { return Or(preds...) }
+func (Combinators[S]) Not(pred Filter[S]) Filter[S]              { return Not(pred) }
+func (Combinators[S]) TupleGt(vals ...TupleValue[S]) Filter[S]   { return TupleGt(vals...) }
+func (Combinators[S]) TupleGte(vals ...TupleValue[S]) Filter[S]  { return TupleGte(vals...) }
+func (Combinators[S]) TupleLt(vals ...TupleValue[S]) Filter[S]   { return TupleLt(vals...) }
+func (Combinators[S]) TupleLte(vals ...TupleValue[S]) Filter[S]  { return TupleLte(vals...) }
+func (Combinators[S]) Paginate(tokens ...PageToken[S]) Filter[S] { return Paginate(tokens...) }
 
 var likeReplacer = strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_")
 
@@ -369,6 +520,18 @@ func (h SelectCol[Scope, T]) dynSelectType() *T { return nil }
 
 // --- Ordering handle ---
 
+// OrderDir specifies the sort direction and null placement for OrderOps.Order.
+type OrderDir uint8
+
+const (
+	Asc OrderDir = iota
+	Desc
+	AscNullsFirst
+	AscNullsLast
+	DescNullsFirst
+	DescNullsLast
+)
+
 // OrderOps provides type-safe ORDER BY direction builders for a column.
 type OrderOps[S any] struct {
 	expr string
@@ -388,6 +551,27 @@ func (h OrderOps[S]) DescNullsFirst() Order[S] {
 }
 func (h OrderOps[S]) DescNullsLast() Order[S] {
 	return Order[S]{expr: h.expr + " DESC NULLS LAST"}
+}
+
+// Order builds an Order[S] term in the requested direction.
+// Unknown OrderDir values default to Asc.
+func (h OrderOps[S]) Order(dir OrderDir) Order[S] {
+	switch dir {
+	case Asc:
+		return h.Asc()
+	case Desc:
+		return h.Desc()
+	case AscNullsFirst:
+		return h.AscNullsFirst()
+	case AscNullsLast:
+		return h.AscNullsLast()
+	case DescNullsFirst:
+		return h.DescNullsFirst()
+	case DescNullsLast:
+		return h.DescNullsLast()
+	default:
+		return h.Asc()
+	}
 }
 
 // --- Filter handles ---
