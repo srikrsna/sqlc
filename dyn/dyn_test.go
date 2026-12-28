@@ -1190,7 +1190,7 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 	// 6. Dynamic UPDATE: fixed assignment + dynamic Set/Clear/Add/RemoveKey + RETURNING select + ErrEmptyUpdate.
 	{
 		f := UpdateAccountFields
-		if _, _, _, err := buildUpdateAccountSQL(UpdateAccountParams{ID: "acc_1", Filter: f.True()}, nil); !errors.Is(err, sqlc.ErrEmptyUpdate) {
+		if _, _, _, err := buildUpdateAccountSQL(UpdateAccountParams{ID: "acc_1", Filter: f.True()}, nil); !errors.Is(err, sqlcx.ErrEmptyUpdate) {
 			t.Fatalf("expected ErrEmptyUpdate, got %v", err)
 		}
 		qStr, args, _, err := buildUpdateAccountSQL(UpdateAccountParams{
@@ -1320,10 +1320,10 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 			return f.And(base, f.RecipientEmail.Eq(email))
 		}
 		combineAnd := func(base ListCredentialsFilter, extra ListCredentialsFilter) ListCredentialsFilter {
-			return sqlc.And(base, extra)
+			return sqlcx.And(base, extra)
 		}
 		f := ListCredentialsFields
-		flt := combineAnd(withEmail(f.Published.Eq(true), "a@b.com"), sqlc.Not(f.Void.Eq(true)))
+		flt := combineAnd(withEmail(f.Published.Eq(true), "a@b.com"), sqlcx.Not(f.Void.Eq(true)))
 		qStr, args, _, err := buildListCredentialsSQL(ListCredentialsParams{
 			Published: true,
 			Limit:     1,
@@ -1348,22 +1348,22 @@ func TestGeneratedDynamicSQL(t *testing.T) {
 	}
 }
 
-func combineGenericFilter[S any](base sqlc.Filter[S], extra ...sqlc.Filter[S]) sqlc.Filter[S] {
-	all := append([]sqlc.Filter[S]{base}, extra...)
-	return sqlc.And(all...)
+func combineGenericFilter[S any](base sqlcx.Filter[S], extra ...sqlcx.Filter[S]) sqlcx.Filter[S] {
+	all := append([]sqlcx.Filter[S]{base}, extra...)
+	return sqlcx.And(all...)
 }
 
 type orderedPageField[S, T any] interface {
-	Eq(T) sqlc.Filter[S]
-	Gt(T) sqlc.Filter[S]
-	Lt(T) sqlc.Filter[S]
-	Bind(T) sqlc.TupleValue[S]
+	Eq(T) sqlcx.Filter[S]
+	Gt(T) sqlcx.Filter[S]
+	Lt(T) sqlcx.Filter[S]
+	Bind(T) sqlcx.TupleValue[S]
 }
 
 type testPageToken[S any] struct {
-	bound sqlc.TupleValue[S]
-	eq    sqlc.Filter[S]
-	after sqlc.Filter[S]
+	bound sqlcx.TupleValue[S]
+	eq    sqlcx.Filter[S]
+	after sqlcx.Filter[S]
 	desc  bool
 }
 
@@ -1375,9 +1375,9 @@ func newTestPageTokenDesc[S, T any](col orderedPageField[S, T], v T) testPageTok
 	return testPageToken[S]{bound: col.Bind(v), eq: col.Eq(v), after: col.Lt(v), desc: true}
 }
 
-func testPaginationPredicate[S any](tokens ...testPageToken[S]) sqlc.Filter[S] {
+func testPaginationPredicate[S any](tokens ...testPageToken[S]) sqlcx.Filter[S] {
 	if len(tokens) == 0 {
-		return sqlc.True[S]()
+		return sqlcx.True[S]()
 	}
 	asc, desc := 0, 0
 	for _, t := range tokens {
@@ -1388,31 +1388,31 @@ func testPaginationPredicate[S any](tokens ...testPageToken[S]) sqlc.Filter[S] {
 		}
 	}
 	if asc == 0 || desc == 0 {
-		vals := make([]sqlc.TupleValue[S], len(tokens))
+		vals := make([]sqlcx.TupleValue[S], len(tokens))
 		for i, t := range tokens {
 			vals[i] = t.bound
 		}
 		if asc > 0 {
-			return sqlc.TupleGt(vals...)
+			return sqlcx.TupleGt(vals...)
 		}
-		return sqlc.TupleLt(vals...)
+		return sqlcx.TupleLt(vals...)
 	}
-	var branches []sqlc.Filter[S]
-	var prev []sqlc.Filter[S]
+	var branches []sqlcx.Filter[S]
+	var prev []sqlcx.Filter[S]
 	for _, t := range tokens {
 		if len(prev) == 0 {
 			branches = append(branches, t.after)
 		} else {
-			branches = append(branches, sqlc.And(append(append([]sqlc.Filter[S](nil), prev...), t.after)...))
+			branches = append(branches, sqlcx.And(append(append([]sqlcx.Filter[S](nil), prev...), t.after)...))
 		}
 		prev = append(prev, t.eq)
 	}
-	return sqlc.Or(branches...)
+	return sqlcx.Or(branches...)
 }
 
 func TestGenericFilterHelper(t *testing.T) {
 	f := ListCredentialsFields
-	flt := combineGenericFilter(f.Published.Eq(true), sqlc.Or(f.Void.Eq(false), f.RecipientEmail.Eq("x@y.com")))
+	flt := combineGenericFilter(f.Published.Eq(true), sqlcx.Or(f.Void.Eq(false), f.RecipientEmail.Eq("x@y.com")))
 	qStr, args, _, err := buildListCredentialsSQL(ListCredentialsParams{
 		Published: true,
 		Limit:     1,
@@ -1457,13 +1457,13 @@ func TestGenericFilterHelper(t *testing.T) {
 		t.Fatalf("unexpected mixed cursor SQL=%s args=%#v", qMixed, argsMixed)
 	}
 
-	// Built-in sqlc.Paginate with OrderDir, mixed directions, and nullable columns.
+	// Built-in Paginate with OrderDir, mixed directions, and handle-level PageAsc/PageDesc/Page.
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	qBuiltIn, argsBuiltIn, _, err := buildListCredentialsSQL(ListCredentialsParams{
 		Published: true,
 		Limit:     10,
-		Filter:    f.Paginate(sqlc.PageNull(f.ExpireTime, &now, sqlc.Asc), sqlc.PageAsc(f.ID, "crd_5")),
-		OrderBy:   []ListCredentialsOrder{f.ExpireTime.Order(sqlc.Asc), f.ID.Order(sqlc.Asc)},
+		Filter:    f.Paginate(f.ExpireTime.Page(&now, sqlcx.Asc), f.ID.PageAsc("crd_5")),
+		OrderBy:   []ListCredentialsOrder{f.ExpireTime.Order(sqlcx.Asc), f.ID.Order(sqlcx.Asc)},
 	}, nil)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)

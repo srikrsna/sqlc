@@ -1,4 +1,4 @@
-package sqlc_test
+package sqlcx_test
 
 import (
 	"errors"
@@ -16,24 +16,24 @@ const (
 )
 
 func TestRuntimeFiltersAndCombinators(t *testing.T) {
-	var comb sqlc.Combinators[testScope]
-	id := sqlc.NewText[testScope]("id")
-	score := sqlc.NewOrdered[testScope, int64]("score")
-	flag := sqlc.NewEq[testScope, bool]("flag")
-	nullable := sqlc.NewNull[testScope]("deleted_at")
-	tags := sqlc.NewArray[testScope, string]("tags", "text")
-	matrix := sqlc.NewArrayEq[testScope, [][]string]("matrix")
-	plain := sqlc.NewPlainJSON[testScope]("meta")
-	jb := sqlc.NewJSON[testScope, []byte]("attrs")
+	var comb sqlcx.Combinators[testScope]
+	id := sqlcx.NewText[testScope]("id")
+	score := sqlcx.NewOrdered[testScope, int64]("score")
+	flag := sqlcx.NewEq[testScope, bool]("flag")
+	nullable := sqlcx.NewNull[testScope]("deleted_at")
+	tags := sqlcx.NewArray[testScope, string]("tags", "text")
+	matrix := sqlcx.NewArrayEq[testScope, [][]string]("matrix")
+	plain := sqlcx.NewPlainJSON[testScope]("meta")
+	jb := sqlcx.NewJSON[testScope, []byte]("attrs")
 
 	// Zero-value filter fails closed.
-	var da sqlc.Args
-	if got := sqlc.BuildWhere(sqlc.Filter[testScope]{}, da.Add); got != "FALSE" {
+	var da sqlcx.Args
+	if got := sqlcx.BuildWhere(sqlcx.Filter[testScope]{}, da.Add); got != "FALSE" {
 		t.Fatalf("empty filter: got %q, want FALSE", got)
 	}
 
 	// Empty Or() fails closed even inside And().
-	da = sqlc.NewArgs("static")
+	da = sqlcx.NewArgs("static")
 	pred := comb.And(
 		id.Contains("100%_\\x"),
 		id.HasPrefix("a"),
@@ -70,9 +70,9 @@ func TestRuntimeFiltersAndCombinators(t *testing.T) {
 		jb.ContainsString("s"),
 		comb.Not(comb.False()),
 		comb.Or(),
-		sqlc.Filter[testScope]{},
+		sqlcx.Filter[testScope]{},
 	)
-	got := sqlc.BuildWhere(pred, da.Add)
+	got := sqlcx.BuildWhere(pred, da.Add)
 	if !strings.Contains(got, "ESCAPE '\\'") ||
 		!strings.Contains(got, "json_extract_path_text(meta,") ||
 		!strings.Contains(got, "jsonb_extract_path_text(attrs,") ||
@@ -81,28 +81,28 @@ func TestRuntimeFiltersAndCombinators(t *testing.T) {
 		t.Fatalf("unexpected WHERE SQL:\n%s", got)
 	}
 	// Top-level generic combinators work across any query Scope.
-	da2 := sqlc.NewArgs()
-	genericPred := sqlc.And(sqlc.True[testScope](), sqlc.Not(sqlc.False[testScope]()), sqlc.Or(id.Eq("x")))
-	if got2 := sqlc.BuildWhere(genericPred, da2.Add); got2 != "((TRUE) AND (NOT (FALSE)) AND (id = $1))" {
+	da2 := sqlcx.NewArgs()
+	genericPred := sqlcx.And(sqlcx.True[testScope](), sqlcx.Not(sqlcx.False[testScope]()), sqlcx.Or(id.Eq("x")))
+	if got2 := sqlcx.BuildWhere(genericPred, da2.Add); got2 != "((TRUE) AND (NOT (FALSE)) AND (id = $1))" {
 		t.Fatalf("generic combinators: got %q", got2)
 	}
 }
 
 func TestRuntimeTupleComparisons(t *testing.T) {
-	var comb sqlc.Combinators[testScope]
-	id := sqlc.NewText[testScope]("id")
-	score := sqlc.NewOrdered[testScope, int64]("score")
+	var comb sqlcx.Combinators[testScope]
+	id := sqlcx.NewText[testScope]("id")
+	score := sqlcx.NewOrdered[testScope, int64]("score")
 
 	// Multi-column tuple comparisons.
 	tests := []struct {
 		name     string
-		pred     sqlc.Filter[testScope]
+		pred     sqlcx.Filter[testScope]
 		wantSQL  string
 		wantArgs []any
 	}{
 		{
 			name:     "TupleGt",
-			pred:     sqlc.TupleGt(score.Bind(10), id.Bind("a")),
+			pred:     sqlcx.TupleGt(score.Bind(10), id.Bind("a")),
 			wantSQL:  "((score, id) > ($1, $2))",
 			wantArgs: []any{int64(10), "a"},
 		},
@@ -114,7 +114,7 @@ func TestRuntimeTupleComparisons(t *testing.T) {
 		},
 		{
 			name:     "TupleLt",
-			pred:     sqlc.TupleLt(score.Bind(10), id.Bind("a")),
+			pred:     sqlcx.TupleLt(score.Bind(10), id.Bind("a")),
 			wantSQL:  "((score, id) < ($1, $2))",
 			wantArgs: []any{int64(10), "a"},
 		},
@@ -132,20 +132,20 @@ func TestRuntimeTupleComparisons(t *testing.T) {
 		},
 		{
 			name:    "EmptyFailsClosed",
-			pred:    sqlc.TupleGt[testScope](),
+			pred:    sqlcx.TupleGt[testScope](),
 			wantSQL: "FALSE",
 		},
 		{
 			name:    "ZeroValueFailsClosed",
-			pred:    sqlc.TupleLt(score.Bind(1), sqlc.TupleValue[testScope]{}),
+			pred:    sqlcx.TupleLt(score.Bind(1), sqlcx.TupleValue[testScope]{}),
 			wantSQL: "FALSE",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			da := sqlc.NewArgs()
-			got := sqlc.BuildWhere(tc.pred, da.Add)
+			da := sqlcx.NewArgs()
+			got := sqlcx.BuildWhere(tc.pred, da.Add)
 			if got != tc.wantSQL {
 				t.Fatalf("got SQL %q, want %q", got, tc.wantSQL)
 			}
@@ -162,117 +162,115 @@ func TestRuntimeTupleComparisons(t *testing.T) {
 	}
 
 	// Mutating the input slice after constructing the filter must not affect rendered SQL.
-	vals := []sqlc.TupleValue[testScope]{score.Bind(1), id.Bind("a")}
-	pred := sqlc.TupleGt(vals...)
+	vals := []sqlcx.TupleValue[testScope]{score.Bind(1), id.Bind("a")}
+	pred := sqlcx.TupleGt(vals...)
 	vals[0] = score.Bind(999)
-	da := sqlc.NewArgs()
-	_ = sqlc.BuildWhere(pred, da.Add)
+	da := sqlcx.NewArgs()
+	_ = sqlcx.BuildWhere(pred, da.Add)
 	if da.Values()[0] != int64(1) {
 		t.Fatalf("expected defensive copy, got %#v", da.Values())
 	}
 }
 
 func TestRuntimePaginate(t *testing.T) {
-	var comb sqlc.Combinators[testScope]
-	id := sqlc.NewText[testScope]("id")
-	score := sqlc.NewOrdered[testScope, int64]("score")
-	type nullableScore struct {
-		sqlc.OrderedOps[testScope, int64]
-		sqlc.NullOps[testScope]
-	}
-	optScore := nullableScore{
-		OrderedOps: sqlc.NewOrdered[testScope, int64]("opt_score"),
-		NullOps:    sqlc.NewNull[testScope]("opt_score"),
-	}
+	var comb sqlcx.Combinators[testScope]
+	id := sqlcx.NewPage[testScope, string]("id")
+	score := sqlcx.NewPage[testScope, int64]("score")
+	optScore := sqlcx.NewNullPage[testScope, int64]("opt_score")
 	v10 := int64(10)
 
 	tests := []struct {
 		name     string
-		pred     sqlc.Filter[testScope]
+		pred     sqlcx.Filter[testScope]
 		wantSQL  string
 		wantArgs []any
 	}{
 		{
 			name:    "Empty",
-			pred:    sqlc.Paginate[testScope](),
+			pred:    sqlcx.Paginate[testScope](),
 			wantSQL: "(TRUE)",
 		},
 		{
 			name:     "AllAscTuple",
-			pred:     comb.Paginate(sqlc.PageAsc(score, int64(10)), sqlc.PageAsc(id, "a")),
+			pred:     comb.Paginate(score.PageAsc(10), id.PageAsc("a")),
 			wantSQL:  "((score, id) > ($1, $2))",
 			wantArgs: []any{int64(10), "a"},
 		},
 		{
 			name:     "AllDescTuple",
-			pred:     sqlc.Paginate(sqlc.PageDesc(score, int64(10)), sqlc.PageDesc(id, "a")),
+			pred:     sqlcx.Paginate(score.PageDesc(10), id.PageDesc("a")),
 			wantSQL:  "((score, id) < ($1, $2))",
 			wantArgs: []any{int64(10), "a"},
 		},
 		{
 			name:     "MixedDescAsc",
-			pred:     sqlc.Paginate(sqlc.Page(score, int64(10), sqlc.Desc), sqlc.Page(id, "a", sqlc.Asc)),
+			pred:     sqlcx.Paginate(score.Page(10, sqlcx.Desc), id.Page("a", sqlcx.Asc)),
 			wantSQL:  "((score < $1) OR ((score = $2) AND (id > $3)))",
 			wantArgs: []any{int64(10), int64(10), "a"},
 		},
 		{
 			name:     "ThreeColumnMixed",
-			pred:     sqlc.Paginate(sqlc.PageAsc(score, int64(1)), sqlc.PageDesc(score, int64(2)), sqlc.PageAsc(id, "x")),
+			pred:     sqlcx.Paginate(score.PageAsc(1), score.PageDesc(2), id.PageAsc("x")),
 			wantSQL:  "((score > $1) OR ((score = $2) AND (score < $3)) OR ((score = $4) AND (score = $5) AND (id > $6)))",
 			wantArgs: []any{int64(1), int64(1), int64(2), int64(1), int64(2), "x"},
 		},
 		{
 			name:     "NullableAscNonNull",
-			pred:     sqlc.Paginate(sqlc.PageNull(optScore, &v10, sqlc.Asc), sqlc.PageAsc(id, "a")),
+			pred:     sqlcx.Paginate(optScore.PageAsc(&v10), id.PageAsc("a")),
 			wantSQL:  "(((opt_score > $1) OR (opt_score IS NULL)) OR ((opt_score = $2) AND (id > $3)))",
 			wantArgs: []any{int64(10), int64(10), "a"},
 		},
 		{
 			name:     "NullableAscNil",
-			pred:     sqlc.Paginate(sqlc.PageNull(optScore, (*int64)(nil), sqlc.Asc), sqlc.PageAsc(id, "a")),
+			pred:     sqlcx.Paginate(optScore.PageAsc(nil), id.PageAsc("a")),
 			wantSQL:  "((opt_score IS NULL) AND (id > $1))",
 			wantArgs: []any{"a"},
 		},
 		{
 			name:    "NullableAscNilSingle",
-			pred:    sqlc.Paginate(sqlc.PageNull(optScore, (*int64)(nil), sqlc.Asc)),
+			pred:    sqlcx.Paginate(optScore.PageAsc(nil)),
 			wantSQL: "(FALSE)",
 		},
 		{
 			name:     "NullableDescNonNull",
-			pred:     sqlc.Paginate(sqlc.PageNull(optScore, &v10, sqlc.Desc), sqlc.PageAsc(id, "a")),
+			pred:     sqlcx.Paginate(optScore.PageDesc(&v10), id.PageAsc("a")),
 			wantSQL:  "((opt_score < $1) OR ((opt_score = $2) AND (id > $3)))",
 			wantArgs: []any{int64(10), int64(10), "a"},
 		},
 		{
 			name:     "NullableDescNil",
-			pred:     sqlc.Paginate(sqlc.PageNull(optScore, (*int64)(nil), sqlc.Desc), sqlc.PageAsc(id, "a")),
+			pred:     sqlcx.Paginate(optScore.PageDesc(nil), id.PageAsc("a")),
 			wantSQL:  "((opt_score IS NOT NULL) OR ((opt_score IS NULL) AND (id > $1)))",
 			wantArgs: []any{"a"},
 		},
 		{
 			name:     "NullableAscNullsFirstNil",
-			pred:     sqlc.Paginate(sqlc.PageNull(optScore, (*int64)(nil), sqlc.AscNullsFirst), sqlc.PageAsc(id, "a")),
+			pred:     sqlcx.Paginate(optScore.Page(nil, sqlcx.AscNullsFirst), id.PageAsc("a")),
 			wantSQL:  "((opt_score IS NOT NULL) OR ((opt_score IS NULL) AND (id > $1)))",
 			wantArgs: []any{"a"},
 		},
 		{
 			name:     "NullableDescNullsLastNonNull",
-			pred:     sqlc.Paginate(sqlc.PageNull(optScore, &v10, sqlc.DescNullsLast), sqlc.PageAsc(id, "a")),
+			pred:     sqlcx.Paginate(optScore.Page(&v10, sqlcx.DescNullsLast), id.PageAsc("a")),
 			wantSQL:  "(((opt_score < $1) OR (opt_score IS NULL)) OR ((opt_score = $2) AND (id > $3)))",
 			wantArgs: []any{int64(10), int64(10), "a"},
 		},
 		{
 			name:    "ZeroTokenFailsClosed",
-			pred:    sqlc.Paginate(sqlc.PageAsc(score, int64(1)), sqlc.PageToken[testScope]{}),
+			pred:    sqlcx.Paginate(score.PageAsc(1), sqlcx.PageToken[testScope]{}),
+			wantSQL: "FALSE",
+		},
+		{
+			name:    "ZeroHandleFailsClosed",
+			pred:    sqlcx.Paginate((sqlcx.PageOps[testScope, int64]{}).PageAsc(1), (sqlcx.NullPageOps[testScope, int64]{}).PageDesc(nil)),
 			wantSQL: "FALSE",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			da := sqlc.NewArgs()
-			got := sqlc.BuildWhere(tc.pred, da.Add)
+			da := sqlcx.NewArgs()
+			got := sqlcx.BuildWhere(tc.pred, da.Add)
 			if got != tc.wantSQL {
 				t.Fatalf("got SQL %q, want %q", got, tc.wantSQL)
 			}
@@ -294,58 +292,58 @@ func TestRuntimeSelectOrderSet(t *testing.T) {
 		colID:   "id",
 		colName: "name",
 	}
-	hID := sqlc.NewSelect[testScope, string](colID)
-	hName := sqlc.NewSelect[testScope, string](colName)
-	hBad := sqlc.NewSelect[testScope, string](99)
+	hID := sqlcx.NewSelect[testScope, string](colID)
+	hName := sqlcx.NewSelect[testScope, string](colName)
+	hBad := sqlcx.NewSelect[testScope, string](99)
 
 	// Select default, subset (passing handles directly without .Col()), nil, and invalid column error.
-	if s, err := sqlc.AssembleSelect[testScope](nil, exprs[:], "id, name", "Q"); err != nil || s != "id, name" {
+	if s, err := sqlcx.AssembleSelect[testScope](nil, exprs[:], "id, name", "Q"); err != nil || s != "id, name" {
 		t.Fatalf("default select: got %q, %v", s, err)
 	}
-	if s, err := sqlc.AssembleSelect([]sqlc.Column[testScope]{hName, hID}, exprs[:], "id, name", "Q"); err != nil || s != "name, id" {
+	if s, err := sqlcx.AssembleSelect([]sqlcx.Column[testScope]{hName, hID}, exprs[:], "id, name", "Q"); err != nil || s != "name, id" {
 		t.Fatalf("subset select: got %q, %v", s, err)
 	}
-	if _, err := sqlc.AssembleSelect([]sqlc.Column[testScope]{nil}, exprs[:], "id, name", "Q"); err == nil {
+	if _, err := sqlcx.AssembleSelect([]sqlcx.Column[testScope]{nil}, exprs[:], "id, name", "Q"); err == nil {
 		t.Fatal("expected error for nil column")
 	}
-	if _, err := sqlc.AssembleSelect([]sqlc.Column[testScope]{hBad}, exprs[:], "id, name", "Q"); err == nil {
+	if _, err := sqlcx.AssembleSelect([]sqlcx.Column[testScope]{hBad}, exprs[:], "id, name", "Q"); err == nil {
 		t.Fatal("expected invalid column error")
 	}
 
 	// ColID extraction.
-	if sqlc.ColID[testScope](hName) != colName || sqlc.ColID[testScope](nil) != 0 {
-		t.Fatalf("unexpected ColID: %v", sqlc.ColID[testScope](hName))
+	if sqlcx.ColID[testScope](hName) != colName || sqlcx.ColID[testScope](nil) != 0 {
+		t.Fatalf("unexpected ColID: %v", sqlcx.ColID[testScope](hName))
 	}
 
 	// Order assembly.
-	ord := sqlc.NewOrder[testScope]("name")
-	if got := sqlc.AssembleOrder[testScope](nil, "ORDER BY id ASC"); got != "ORDER BY id ASC" {
+	ord := sqlcx.NewOrder[testScope]("name")
+	if got := sqlcx.AssembleOrder[testScope](nil, "ORDER BY id ASC"); got != "ORDER BY id ASC" {
 		t.Fatalf("fallback order: got %q", got)
 	}
-	if got := sqlc.AssembleOrder([]sqlc.Order[testScope]{ord.AscNullsFirst(), ord.DescNullsLast()}, ""); got != " ORDER BY name ASC NULLS FIRST, name DESC NULLS LAST " {
+	if got := sqlcx.AssembleOrder([]sqlcx.Order[testScope]{ord.AscNullsFirst(), ord.DescNullsLast()}, ""); got != " ORDER BY name ASC NULLS FIRST, name DESC NULLS LAST " {
 		t.Fatalf("dynamic order: got %q", got)
 	}
 
 	// Set assembly: empty error, last-write-wins, lazy fixed set override.
-	setName := sqlc.NewSet[testScope, string]("name")
-	clearBio := sqlc.NewClear[testScope]("bio")
-	addCount := sqlc.NewAdd[testScope, int64]("count")
-	rmKey := sqlc.NewJSONSet[testScope]("attrs")
+	setName := sqlcx.NewSet[testScope, string]("name")
+	clearBio := sqlcx.NewClear[testScope]("bio")
+	addCount := sqlcx.NewAdd[testScope, int64]("count")
+	rmKey := sqlcx.NewJSONSet[testScope]("attrs")
 
-	var da sqlc.Args
-	if _, err := sqlc.AssembleSet[testScope](nil, nil, da.Add); !errors.Is(err, sqlc.ErrEmptyUpdate) {
+	var da sqlcx.Args
+	if _, err := sqlcx.AssembleSet[testScope](nil, nil, da.Add); !errors.Is(err, sqlcx.ErrEmptyUpdate) {
 		t.Fatalf("expected ErrEmptyUpdate, got %v", err)
 	}
 
 	lazyCalled := false
-	fixed := []sqlc.FixedSet{
+	fixed := []sqlcx.FixedSet{
 		{Col: "updated_at", Expr: "updated_at = now()"},
 		{Col: "name", Build: func(nextArg func(any) string) string {
 			lazyCalled = true
 			return "name = " + nextArg("fixed")
 		}},
 	}
-	gotSet, err := sqlc.AssembleSet(fixed, []sqlc.Set[testScope]{
+	gotSet, err := sqlcx.AssembleSet(fixed, []sqlcx.Set[testScope]{
 		setName.Set("first"),
 		setName.Set("second"),
 		clearBio.Clear(),
@@ -368,53 +366,53 @@ func TestRuntimeSelectOrderSet(t *testing.T) {
 }
 
 func TestRuntimeOrderDir(t *testing.T) {
-	ord := sqlc.NewOrder[testScope]("created_at")
+	ord := sqlcx.NewOrder[testScope]("created_at")
 
 	tests := []struct {
 		name      string
-		dir       sqlc.OrderDir
+		dir       sqlcx.OrderDir
 		wantSQL   string
-		wantOrder sqlc.Order[testScope]
+		wantOrder sqlcx.Order[testScope]
 	}{
 		{
 			name:      "Asc",
-			dir:       sqlc.Asc,
+			dir:       sqlcx.Asc,
 			wantSQL:   " ORDER BY created_at ASC ",
 			wantOrder: ord.Asc(),
 		},
 		{
 			name:      "Desc",
-			dir:       sqlc.Desc,
+			dir:       sqlcx.Desc,
 			wantSQL:   " ORDER BY created_at DESC ",
 			wantOrder: ord.Desc(),
 		},
 		{
 			name:      "AscNullsFirst",
-			dir:       sqlc.AscNullsFirst,
+			dir:       sqlcx.AscNullsFirst,
 			wantSQL:   " ORDER BY created_at ASC NULLS FIRST ",
 			wantOrder: ord.AscNullsFirst(),
 		},
 		{
 			name:      "AscNullsLast",
-			dir:       sqlc.AscNullsLast,
+			dir:       sqlcx.AscNullsLast,
 			wantSQL:   " ORDER BY created_at ASC NULLS LAST ",
 			wantOrder: ord.AscNullsLast(),
 		},
 		{
 			name:      "DescNullsFirst",
-			dir:       sqlc.DescNullsFirst,
+			dir:       sqlcx.DescNullsFirst,
 			wantSQL:   " ORDER BY created_at DESC NULLS FIRST ",
 			wantOrder: ord.DescNullsFirst(),
 		},
 		{
 			name:      "DescNullsLast",
-			dir:       sqlc.DescNullsLast,
+			dir:       sqlcx.DescNullsLast,
 			wantSQL:   " ORDER BY created_at DESC NULLS LAST ",
 			wantOrder: ord.DescNullsLast(),
 		},
 		{
 			name:      "UnknownDefaultsToAsc",
-			dir:       sqlc.OrderDir(99),
+			dir:       sqlcx.OrderDir(99),
 			wantSQL:   " ORDER BY created_at ASC ",
 			wantOrder: ord.Asc(),
 		},
@@ -426,7 +424,7 @@ func TestRuntimeOrderDir(t *testing.T) {
 			if got != tc.wantOrder {
 				t.Fatalf("ord.Order(%d) = %#v, want %#v", tc.dir, got, tc.wantOrder)
 			}
-			if sqlStr := sqlc.AssembleOrder([]sqlc.Order[testScope]{got}, ""); sqlStr != tc.wantSQL {
+			if sqlStr := sqlcx.AssembleOrder([]sqlcx.Order[testScope]{got}, ""); sqlStr != tc.wantSQL {
 				t.Fatalf("AssembleOrder = %q, want %q", sqlStr, tc.wantSQL)
 			}
 		})

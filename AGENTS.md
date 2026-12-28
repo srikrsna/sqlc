@@ -36,7 +36,7 @@ sqlc generate (protobuf GenerateRequest on stdin)
 
 ## Key Directories
 
-- `sqlc.go` / `sqlc_test.go` — Zero-dependency root runtime package (`package sqlc`, imported as `github.com/srikrsna/sqlc`) exporting generic query-scoped types (`Filter[S]`, `Order[S]`, `OrderDir`, `Set[S]`, `Column[S]`, `TypedSelect[T]`, `SelectCol[S, T]`, `TupleValue[S]`, `PageToken[S]`, `Combinators[S]`, top-level `And`/`Or`/`Not`/`True`/`False`/`TupleGt`/`TupleGte`/`TupleLt`/`TupleLte`/`Paginate`/`PageAsc`/`PageDesc`/`Page`/`PageNull`, operator handles, and SQL assembly helpers).
+- `sqlcx.go` / `sqlcx_test.go` — Zero-dependency root runtime package (`package sqlcx`, imported as `github.com/srikrsna/sqlc`) exporting generic query-scoped types (`Filter[S]`, `Order[S]`, `OrderDir`, `Set[S]`, `Column[S]`, `TypedSelect[T]`, `SelectCol[S, T]`, `TupleValue[S]`, `PageToken[S]`, `PageOps[S, T]`, `NullPageOps[S, T]`, `Combinators[S]`, top-level `And`/`Or`/`Not`/`True`/`False`/`TupleGt`/`TupleGte`/`TupleLt`/`TupleLte`/`Paginate`, operator handles, and SQL assembly helpers).
 - `cmd/sqlc-gen-dyn/` — Thin plugin binary entrypoint (`main.go`) invoking `plugin-sdk-go/codegen.Run(dyn.Generate)`.
 - `dyn/` — Core codegen library package implementing directive parsing, option loading, catalog/type resolution, PostgreSQL AST analysis, Go code generation, and all tests (`package dyn_test`).
 - `.bin/` *(gitignored via `.git/info/exclude`)* — Local build output target for the plugin binary.
@@ -107,7 +107,7 @@ sql:
 - `dyn/options.go` — Plugin/global JSON options, `GoTypeSpec` custom unmarshaler, defaults (`filter_prefix="__"`, `output_files_suffix="_dyn"`, `sql_package="database/sql"`).
 - `dyn/types.go` — `CatalogIndex`, `BuildCatalogIndex`, `ResolveColumnType`, `MatchModelStruct`, naming/inflection helpers.
 - `dyn/analyzer.go` — `AnalyzedQuery` IR, `AnalyzeQuery`, `astWalker`, clause span extraction, SQL segmentation, and static parameter renumbering.
-- `sqlc.go` — Stdlib-only runtime library (`package sqlc`) imported by generated `*_dyn.sql.go` files (`ErrEmptyUpdate`, `Filter`, `Order`, `Set`, `Combinators`, operator handles, `Args`, `BuildWhere`, `AssembleSelect`/`Set`/`Order`).
+- `sqlcx.go` — Stdlib-only runtime library (`package sqlcx`) imported by generated `*_dyn.sql.go` files (`ErrEmptyUpdate`, `Filter`, `Order`, `Set`, `PageOps`, `NullPageOps`, `Combinators`, operator handles, `Args`, `BuildWhere`, `AssembleSelect`/`Set`/`Order`).
 - `dyn/codegen.go` — `Generate` and per-file `*_dyn.sql.go` emitter (phantom scope tags, type aliases, custom `<QueryName>Row` structs, typed field namespaces, builders, row scanners, generic `*Col[T]` helpers).
 - `dyn/dyn_test.go` — Unit tests for directives/options/types/errors plus `TestEndToEndSqlcGenerate` (full `sqlc generate` + `go test` for `database/sql` and `pgx/v5`).
 - `dyn/codegen_test.go` — In-process `TestInProcessGenerateComprehensive` covering complex SQL constructs across 4 option/driver matrices.

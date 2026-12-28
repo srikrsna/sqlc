@@ -344,7 +344,7 @@ WHERE $1`,
 				if !strings.Contains(leftSrc, "var _e1c10 *ReviewStatus") || !strings.Contains(leftSrc, "var _e1c11 NullReviewStatus") {
 					t.Errorf("stdlib left embed enum scan var types mismatch:\n%s", leftSrc)
 				}
-				if !strings.Contains(leftSrc, "sqlc.SelectCol[listLeftEmbedScope, sql.NullString]") {
+				if !strings.Contains(leftSrc, "sqlcx.SelectCol[listLeftEmbedScope, sql.NullString]") {
 					t.Errorf("stdlib left embed SelectCol should use nullable type sql.NullString:\n%s", leftSrc)
 				}
 			case "pgx_v5_default":
@@ -357,14 +357,14 @@ WHERE $1`,
 				if !strings.Contains(leftSrc, "var _e1c10 *ReviewStatus") || !strings.Contains(leftSrc, "var _e1c11 NullReviewStatus") {
 					t.Errorf("pgx/v5 left embed enum scan var types mismatch:\n%s", leftSrc)
 				}
-				if !strings.Contains(leftSrc, "sqlc.SelectCol[listLeftEmbedScope, pgtype.Text]") {
+				if !strings.Contains(leftSrc, "sqlcx.SelectCol[listLeftEmbedScope, pgtype.Text]") {
 					t.Errorf("pgx/v5 left embed SelectCol should use nullable pgtype.Text:\n%s", leftSrc)
 				}
 			case "pgx_v5_pointers":
 				if !strings.Contains(leftSrc, "var _e1c0 *string") || !strings.Contains(leftSrc, "var _e1c2 *string") || !strings.Contains(leftSrc, "var _e1c11 *ReviewStatus") {
 					t.Errorf("pgx/v5 pointers left embed scan var types mismatch:\n%s", leftSrc)
 				}
-				if !strings.Contains(leftSrc, "sqlc.SelectCol[listLeftEmbedScope, *string]") {
+				if !strings.Contains(leftSrc, "sqlcx.SelectCol[listLeftEmbedScope, *string]") {
 					t.Errorf("pgx/v5 pointers left embed SelectCol should use *string:\n%s", leftSrc)
 				}
 			}
@@ -394,7 +394,7 @@ WHERE $1`,
 
 			// 6. Select-only LEFT JOIN embed: grouped f.C / f.Cr with no empty struct{}.
 			selOnlySrc := fileMap["select_only_dyn.sql.go"]
-			if !strings.Contains(selOnlySrc, "f.C.ID = sqlc.NewSelect") || !strings.Contains(selOnlySrc, "f.Cr.ID = sqlc.NewSelect") {
+			if !strings.Contains(selOnlySrc, "f.C.ID = sqlcx.NewSelect") || !strings.Contains(selOnlySrc, "f.Cr.ID = sqlcx.NewSelect") {
 				t.Errorf("select-only embed should group fields under f.C and f.Cr:\n%s", selOnlySrc)
 			}
 			if strings.Contains(selOnlySrc, "struct{ }") || strings.Contains(selOnlySrc, "struct{}") {
