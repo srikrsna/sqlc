@@ -431,16 +431,16 @@ WHERE org_name = $1 AND $2 -- trailing comment`,
 				if !strings.Contains(accFile, "TrueCol ") {
 					t.Errorf("expected True column renamed to TrueCol to avoid colliding with True() method:\n%s", accFile)
 				}
-				if !strings.Contains(accFile, "sqlcx.ArrayEqOps[listAccountsModelScope, [][]string]") {
-					t.Errorf("expected 2D array to use sqlcx.ArrayEqOps:\n%s", accFile)
+				if !strings.Contains(accFile, "runtime.ArrayEqOps[listAccountsModelScope, [][]string]") {
+					t.Errorf("expected 2D array to use runtime.ArrayEqOps:\n%s", accFile)
 				}
 			}
 			if variant.name == "stdlib_all_flags" {
 				if !strings.Contains(accFile, `"github.com/gofrs/uuid/v5"`) {
 					t.Errorf("expected versioned import github.com/gofrs/uuid/v5 to be kept:\n%s", accFile)
 				}
-				if !strings.Contains(accFile, "sqlcx.OrderedOps[listAccountsModelScope, uuid.UUID]") {
-					t.Errorf("expected overridden text column to use sqlcx.OrderedOps[..., uuid.UUID]:\n%s", accFile)
+				if !strings.Contains(accFile, "runtime.OrderedOps[listAccountsModelScope, uuid.UUID]") {
+					t.Errorf("expected overridden text column to use runtime.OrderedOps[..., uuid.UUID]:\n%s", accFile)
 				}
 			}
 
@@ -450,14 +450,14 @@ WHERE org_name = $1 AND $2 -- trailing comment`,
 			if !strings.Contains(collapsed, "DynSelect []ParamCollisionQueryColumn") ||
 				!strings.Contains(collapsed, "OrderBy ParamCollisionQueryOrderByFilter") ||
 				!strings.Contains(collapsed, "DynOrderBy []ParamCollisionQueryOrder") ||
-				!strings.Contains(edgeFile, "sqlcx.AssembleOrder(arg.DynOrderBy,") {
+				!strings.Contains(edgeFile, "runtime.AssembleOrder(arg.DynOrderBy,") {
 				t.Errorf("expected consistent DynSelect/OrderBy/DynOrderBy handling in edge_dyn.sql.go:\n%s", edgeFile)
 			}
 
-			// Verify audit_dyn.sql.go uses sqlcx.PlainJSONOps (NOT sqlcx.JSONOps) for plain json column.
+			// Verify audit_dyn.sql.go uses runtime.PlainJSONOps (NOT runtime.JSONOps) for plain json column.
 			auditFile := fileMap["audit_dyn.sql.go"]
-			if !strings.Contains(auditFile, "sqlcx.PlainJSONOps[selectAuditEventsScope]") {
-				t.Errorf("expected plain json column to use sqlcx.PlainJSONOps in audit_dyn.sql.go:\n%s", auditFile)
+			if !strings.Contains(auditFile, "runtime.PlainJSONOps[selectAuditEventsScope]") {
+				t.Errorf("expected plain json column to use runtime.PlainJSONOps in audit_dyn.sql.go:\n%s", auditFile)
 			}
 
 			// Verify roles_dyn.sql.go: LEFT JOIN nullable + custom Row structs emitted + repeated sqlc.embed + custom package alias import.
@@ -473,11 +473,11 @@ WHERE org_name = $1 AND $2 -- trailing comment`,
 				(!strings.Contains(rolesCollapsed, "Roles Roles") || !strings.Contains(rolesCollapsed, "Roles_2 Roles")) {
 				t.Errorf("expected embedded Role / Role_2 fields on ListRolesDoubleEmbeddedRow:\n%s", rolesFile)
 			}
-			if !strings.Contains(rolesFile, "sqlcx.NullOps[listRolesJoinedFilterScope]") {
-				t.Errorf("expected LEFT JOIN right table to get sqlcx.NullOps in roles_dyn.sql.go:\n%s", rolesFile)
+			if !strings.Contains(rolesFile, "runtime.NullOps[listRolesJoinedFilterScope]") {
+				t.Errorf("expected LEFT JOIN right table to get runtime.NullOps in roles_dyn.sql.go:\n%s", rolesFile)
 			}
-			if !strings.Contains(rolesFile, "sqlcx.NullPageOps[listRolesJoinedFilterScope,") {
-				t.Errorf("expected LEFT JOIN right table ordered column to get sqlcx.NullPageOps in roles_dyn.sql.go:\n%s", rolesFile)
+			if !strings.Contains(rolesFile, "runtime.NullPageOps[listRolesJoinedFilterScope,") {
+				t.Errorf("expected LEFT JOIN right table ordered column to get runtime.NullPageOps in roles_dyn.sql.go:\n%s", rolesFile)
 			}
 			if !strings.Contains(rolesFile, "&i.Role.Preset") && !strings.Contains(rolesFile, "&i.Roles.Preset") {
 				t.Errorf("expected first embedded field scan path in roles_dyn.sql.go:\n%s", rolesFile)

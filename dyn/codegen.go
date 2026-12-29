@@ -16,10 +16,13 @@ import (
 	"github.com/sqlc-dev/plugin-sdk-go/plugin"
 )
 
-// RuntimeImportPath is the lightweight, stdlib-only runtime package imported by generated files.
+// PublicImportPath is the user-facing package imported for exported type aliases.
+// RuntimeImportPath is the generated-code-only runtime package imported for SQL
+// assembly helpers, operator handles, and constructors.
 const (
-	RuntimeImportPath  = "github.com/srikrsna/sqlc"
-	RuntimePackageName = "sqlcx"
+	PublicImportPath  = "github.com/srikrsna/sqlc"
+	PublicPackageName = "sqlcx"
+	RuntimeImportPath = "github.com/srikrsna/sqlc/runtime"
 )
 
 // Generate is the sqlc plugin codegen entrypoint.
@@ -102,6 +105,7 @@ func generateQueryFile(srcFile string, queries []*AnalyzedQuery, opts *Options) 
 	imports := map[string]string{
 		"context":         "",
 		"strings":         "",
+		PublicImportPath:  PublicPackageName,
 		RuntimeImportPath: "",
 	}
 	if opts.WrapErrors {
@@ -225,8 +229,8 @@ func importLocalIdent(imp, alias string) string {
 	if alias != "" {
 		return alias
 	}
-	if imp == RuntimeImportPath {
-		return RuntimePackageName
+	if imp == PublicImportPath {
+		return PublicPackageName
 	}
 	if imp == "database/sql" {
 		return "sql"
@@ -413,7 +417,7 @@ func uniqueNamespaceFieldName(base string, used map[string]bool) string {
 func initNamespaceUsed(hasFilter bool) map[string]bool {
 	used := map[string]bool{}
 	if hasFilter {
-		// Prevent struct fields from colliding with embedded sqlcx.Combinators methods/field.
+		// Prevent struct fields from colliding with embedded runtime.Combinators methods/field.
 		used["Combinators"] = true
 		used["And"] = true
 		used["Or"] = true
@@ -736,7 +740,7 @@ func writeSlotFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, slot *FilterSl
 func writeFieldsStructAndVar(b *bytes.Buffer, qName, typeName, varName string, topFields []fieldSpec, groups []tableGroupSpec, filterScope string) {
 	fmt.Fprintf(b, "type %s struct {\n", typeName)
 	if filterScope != "" {
-		fmt.Fprintf(b, "\tsqlcx.Combinators[%s]\n", filterScope)
+		fmt.Fprintf(b, "\truntime.Combinators[%s]\n", filterScope)
 	}
 	for _, g := range groups {
 		fmt.Fprintf(b, "\t%s struct {\n", g.GoName)
@@ -769,10 +773,10 @@ func fieldStructTypeExpr(fs fieldSpec) string {
 		embeds = append(embeds, filterEmbedTypes(fs.FilterScope, fs.FilterCol.Type)...)
 	}
 	if fs.OrderCol != nil {
-		embeds = append(embeds, fmt.Sprintf("sqlcx.OrderOps[%s]", fs.OrderScope))
+		embeds = append(embeds, fmt.Sprintf("runtime.OrderOps[%s]", fs.OrderScope))
 	}
 	if fs.SelectCol != nil {
-		embeds = append(embeds, fmt.Sprintf("sqlcx.SelectCol[%s, %s]", fs.SelectScope, fs.SelectCol.Type.FieldGoType))
+		embeds = append(embeds, fmt.Sprintf("runtime.SelectCol[%s, %s]", fs.SelectScope, fs.SelectCol.Type.FieldGoType))
 	}
 	if fs.UpdateCol != nil {
 		embeds = append(embeds, updateEmbedTypes(fs.UpdateScope, fs.UpdateCol.Type)...)
@@ -790,36 +794,36 @@ func filterEmbedTypes(scope string, ti TypeInfo) []string {
 	case KindText:
 		isOrdered = true
 		if ti.BaseGoType == "string" {
-			out = append(out, fmt.Sprintf("sqlcx.TextOps[%s]", scope))
+			out = append(out, fmt.Sprintf("runtime.TextOps[%s]", scope))
 		} else {
-			out = append(out, fmt.Sprintf("sqlcx.OrderedOps[%s, %s]", scope, ti.BaseGoType))
+			out = append(out, fmt.Sprintf("runtime.OrderedOps[%s, %s]", scope, ti.BaseGoType))
 		}
 	case KindInt, KindFloat, KindNumeric, KindTime:
 		isOrdered = true
-		out = append(out, fmt.Sprintf("sqlcx.OrderedOps[%s, %s]", scope, ti.BaseGoType))
+		out = append(out, fmt.Sprintf("runtime.OrderedOps[%s, %s]", scope, ti.BaseGoType))
 	case KindBool, KindBytes:
-		out = append(out, fmt.Sprintf("sqlcx.EqOps[%s, %s]", scope, ti.BaseGoType))
+		out = append(out, fmt.Sprintf("runtime.EqOps[%s, %s]", scope, ti.BaseGoType))
 	case KindJSON:
-		out = append(out, fmt.Sprintf("sqlcx.PlainJSONOps[%s]", scope))
+		out = append(out, fmt.Sprintf("runtime.PlainJSONOps[%s]", scope))
 	case KindJSONB:
-		out = append(out, fmt.Sprintf("sqlcx.JSONOps[%s, %s]", scope, ti.BaseGoType))
+		out = append(out, fmt.Sprintf("runtime.JSONOps[%s, %s]", scope, ti.BaseGoType))
 	case KindArray:
-		out = append(out, fmt.Sprintf("sqlcx.ArrayOps[%s, %s]", scope, ti.ElemGoType))
+		out = append(out, fmt.Sprintf("runtime.ArrayOps[%s, %s]", scope, ti.ElemGoType))
 	case KindUUID, KindEnum, KindOther:
 		if ti.IsArray {
-			out = append(out, fmt.Sprintf("sqlcx.ArrayEqOps[%s, %s]", scope, ti.BaseGoType))
+			out = append(out, fmt.Sprintf("runtime.ArrayEqOps[%s, %s]", scope, ti.BaseGoType))
 		} else {
-			out = append(out, fmt.Sprintf("sqlcx.ComparableOps[%s, %s]", scope, ti.BaseGoType))
+			out = append(out, fmt.Sprintf("runtime.ComparableOps[%s, %s]", scope, ti.BaseGoType))
 		}
 	}
 	if ti.Nullable {
-		out = append(out, fmt.Sprintf("sqlcx.NullOps[%s]", scope))
+		out = append(out, fmt.Sprintf("runtime.NullOps[%s]", scope))
 	}
 	if isOrdered {
 		if ti.Nullable {
-			out = append(out, fmt.Sprintf("sqlcx.NullPageOps[%s, %s]", scope, ti.BaseGoType))
+			out = append(out, fmt.Sprintf("runtime.NullPageOps[%s, %s]", scope, ti.BaseGoType))
 		} else {
-			out = append(out, fmt.Sprintf("sqlcx.PageOps[%s, %s]", scope, ti.BaseGoType))
+			out = append(out, fmt.Sprintf("runtime.PageOps[%s, %s]", scope, ti.BaseGoType))
 		}
 	}
 	return out
@@ -827,15 +831,15 @@ func filterEmbedTypes(scope string, ti TypeInfo) []string {
 
 func updateEmbedTypes(scope string, ti TypeInfo) []string {
 	var out []string
-	out = append(out, fmt.Sprintf("sqlcx.SetOps[%s, %s]", scope, ti.BaseGoType))
+	out = append(out, fmt.Sprintf("runtime.SetOps[%s, %s]", scope, ti.BaseGoType))
 	if ti.Nullable {
-		out = append(out, fmt.Sprintf("sqlcx.ClearOps[%s]", scope))
+		out = append(out, fmt.Sprintf("runtime.ClearOps[%s]", scope))
 	}
 	if ti.Kind == KindInt || ti.Kind == KindFloat || ti.Kind == KindNumeric {
-		out = append(out, fmt.Sprintf("sqlcx.AddOps[%s, %s]", scope, ti.BaseGoType))
+		out = append(out, fmt.Sprintf("runtime.AddOps[%s, %s]", scope, ti.BaseGoType))
 	}
 	if ti.Kind == KindJSONB {
-		out = append(out, fmt.Sprintf("sqlcx.JSONSetOps[%s]", scope))
+		out = append(out, fmt.Sprintf("runtime.JSONSetOps[%s]", scope))
 	}
 	return out
 }
@@ -856,39 +860,39 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 			if ti.BaseGoType == "string" {
 				parts = append(parts, struct{ field, init string }{
 					field: "TextOps",
-					init:  fmt.Sprintf("sqlcx.NewText[%s](%s)", scope, colLit),
+					init:  fmt.Sprintf("runtime.NewText[%s](%s)", scope, colLit),
 				})
 			} else {
 				parts = append(parts, struct{ field, init string }{
 					field: "OrderedOps",
-					init:  fmt.Sprintf("sqlcx.NewOrdered[%s, %s](%s)", scope, ti.BaseGoType, colLit),
+					init:  fmt.Sprintf("runtime.NewOrdered[%s, %s](%s)", scope, ti.BaseGoType, colLit),
 				})
 			}
 		case KindInt, KindFloat, KindNumeric, KindTime:
 			isOrdered = true
 			parts = append(parts, struct{ field, init string }{
 				field: "OrderedOps",
-				init:  fmt.Sprintf("sqlcx.NewOrdered[%s, %s](%s)", scope, ti.BaseGoType, colLit),
+				init:  fmt.Sprintf("runtime.NewOrdered[%s, %s](%s)", scope, ti.BaseGoType, colLit),
 			})
 		case KindBool, KindBytes:
 			parts = append(parts, struct{ field, init string }{
 				field: "EqOps",
-				init:  fmt.Sprintf("sqlcx.NewEq[%s, %s](%s)", scope, ti.BaseGoType, colLit),
+				init:  fmt.Sprintf("runtime.NewEq[%s, %s](%s)", scope, ti.BaseGoType, colLit),
 			})
 		case KindJSON:
 			parts = append(parts, struct{ field, init string }{
 				field: "PlainJSONOps",
-				init:  fmt.Sprintf("sqlcx.NewPlainJSON[%s](%s)", scope, colLit),
+				init:  fmt.Sprintf("runtime.NewPlainJSON[%s](%s)", scope, colLit),
 			})
 		case KindJSONB:
 			parts = append(parts, struct{ field, init string }{
 				field: "JSONOps",
-				init:  fmt.Sprintf("sqlcx.NewJSON[%s, %s](%s)", scope, ti.BaseGoType, colLit),
+				init:  fmt.Sprintf("runtime.NewJSON[%s, %s](%s)", scope, ti.BaseGoType, colLit),
 			})
 		case KindArray:
-			init := fmt.Sprintf("sqlcx.NewArray[%s, %s](%s, %q)", scope, ti.ElemGoType, colLit, ti.ElemPGType)
+			init := fmt.Sprintf("runtime.NewArray[%s, %s](%s, %q)", scope, ti.ElemGoType, colLit, ti.ElemPGType)
 			if ti.NeedsPQArray {
-				init = fmt.Sprintf("sqlcx.NewArrayWrap[%s, %s](%s, %q, func(v []%s) any { return pq.Array(v) })", scope, ti.ElemGoType, colLit, ti.ElemPGType, ti.ElemGoType)
+				init = fmt.Sprintf("runtime.NewArrayWrap[%s, %s](%s, %q, func(v []%s) any { return pq.Array(v) })", scope, ti.ElemGoType, colLit, ti.ElemPGType, ti.ElemGoType)
 			}
 			parts = append(parts, struct{ field, init string }{
 				field: "ArrayOps",
@@ -896,9 +900,9 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 			})
 		default:
 			if ti.IsArray {
-				init := fmt.Sprintf("sqlcx.NewArrayEq[%s, %s](%s)", scope, ti.BaseGoType, colLit)
+				init := fmt.Sprintf("runtime.NewArrayEq[%s, %s](%s)", scope, ti.BaseGoType, colLit)
 				if ti.NeedsPQArray {
-					init = fmt.Sprintf("sqlcx.NewArrayEqWrap[%s, %s](%s, func(v %s) any { return pq.Array(v) })", scope, ti.BaseGoType, colLit, ti.BaseGoType)
+					init = fmt.Sprintf("runtime.NewArrayEqWrap[%s, %s](%s, func(v %s) any { return pq.Array(v) })", scope, ti.BaseGoType, colLit, ti.BaseGoType)
 				}
 				parts = append(parts, struct{ field, init string }{
 					field: "ArrayEqOps",
@@ -907,26 +911,26 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 			} else {
 				parts = append(parts, struct{ field, init string }{
 					field: "ComparableOps",
-					init:  fmt.Sprintf("sqlcx.NewComparable[%s, %s](%s)", scope, ti.BaseGoType, colLit),
+					init:  fmt.Sprintf("runtime.NewComparable[%s, %s](%s)", scope, ti.BaseGoType, colLit),
 				})
 			}
 		}
 		if ti.Nullable {
 			parts = append(parts, struct{ field, init string }{
 				field: "NullOps",
-				init:  fmt.Sprintf("sqlcx.NewNull[%s](%s)", scope, colLit),
+				init:  fmt.Sprintf("runtime.NewNull[%s](%s)", scope, colLit),
 			})
 		}
 		if isOrdered {
 			if ti.Nullable {
 				parts = append(parts, struct{ field, init string }{
 					field: "NullPageOps",
-					init:  fmt.Sprintf("sqlcx.NewNullPage[%s, %s](%s)", scope, ti.BaseGoType, colLit),
+					init:  fmt.Sprintf("runtime.NewNullPage[%s, %s](%s)", scope, ti.BaseGoType, colLit),
 				})
 			} else {
 				parts = append(parts, struct{ field, init string }{
 					field: "PageOps",
-					init:  fmt.Sprintf("sqlcx.NewPage[%s, %s](%s)", scope, ti.BaseGoType, colLit),
+					init:  fmt.Sprintf("runtime.NewPage[%s, %s](%s)", scope, ti.BaseGoType, colLit),
 				})
 			}
 		}
@@ -934,22 +938,22 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 	if fs.OrderCol != nil {
 		parts = append(parts, struct{ field, init string }{
 			field: "OrderOps",
-			init:  fmt.Sprintf("sqlcx.NewOrder[%s](%q)", fs.OrderScope, fs.OrderCol.SQLExpr),
+			init:  fmt.Sprintf("runtime.NewOrder[%s](%q)", fs.OrderScope, fs.OrderCol.SQLExpr),
 		})
 	}
 	if fs.SelectCol != nil {
 		parts = append(parts, struct{ field, init string }{
 			field: "SelectCol",
-			init:  fmt.Sprintf("sqlcx.NewSelect[%s, %s](%sCol%s)", fs.SelectScope, fs.SelectCol.Type.FieldGoType, lowerFirst(qName), fs.SelectCol.GoName),
+			init:  fmt.Sprintf("runtime.NewSelect[%s, %s](%sCol%s)", fs.SelectScope, fs.SelectCol.Type.FieldGoType, lowerFirst(qName), fs.SelectCol.GoName),
 		})
 	}
 	if fs.UpdateCol != nil {
 		colLit := strconv.Quote(fs.UpdateCol.SQLIdent)
 		scope := fs.UpdateScope
 		ti := fs.UpdateCol.Type
-		setInit := fmt.Sprintf("sqlcx.NewSet[%s, %s](%s)", scope, ti.BaseGoType, colLit)
+		setInit := fmt.Sprintf("runtime.NewSet[%s, %s](%s)", scope, ti.BaseGoType, colLit)
 		if ti.NeedsPQArray {
-			setInit = fmt.Sprintf("sqlcx.NewSetWrap[%s, %s](%s, func(v %s) any { return pq.Array(v) })", scope, ti.BaseGoType, colLit, ti.BaseGoType)
+			setInit = fmt.Sprintf("runtime.NewSetWrap[%s, %s](%s, func(v %s) any { return pq.Array(v) })", scope, ti.BaseGoType, colLit, ti.BaseGoType)
 		}
 		parts = append(parts, struct{ field, init string }{
 			field: "SetOps",
@@ -958,19 +962,19 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 		if ti.Nullable {
 			parts = append(parts, struct{ field, init string }{
 				field: "ClearOps",
-				init:  fmt.Sprintf("sqlcx.NewClear[%s](%s)", scope, colLit),
+				init:  fmt.Sprintf("runtime.NewClear[%s](%s)", scope, colLit),
 			})
 		}
 		if ti.Kind == KindInt || ti.Kind == KindFloat || ti.Kind == KindNumeric {
 			parts = append(parts, struct{ field, init string }{
 				field: "AddOps",
-				init:  fmt.Sprintf("sqlcx.NewAdd[%s, %s](%s)", scope, ti.BaseGoType, colLit),
+				init:  fmt.Sprintf("runtime.NewAdd[%s, %s](%s)", scope, ti.BaseGoType, colLit),
 			})
 		}
 		if ti.Kind == KindJSONB {
 			parts = append(parts, struct{ field, init string }{
 				field: "JSONSetOps",
-				init:  fmt.Sprintf("sqlcx.NewJSONSet[%s](%s)", scope, colLit),
+				init:  fmt.Sprintf("runtime.NewJSONSet[%s](%s)", scope, colLit),
 			})
 		}
 	}
@@ -1001,7 +1005,7 @@ func writeBuildSQLFunc(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, method
 		}
 	}
 	if len(eagerParams) > 0 {
-		b.WriteString("\tda := sqlcx.NewArgs(\n")
+		b.WriteString("\tda := runtime.NewArgs(\n")
 		for _, sp := range eagerParams {
 			expr := "arg." + sp.GoName
 			if sp.Type.NeedsPQArray {
@@ -1011,7 +1015,7 @@ func writeBuildSQLFunc(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, method
 		}
 		b.WriteString("\t)\n")
 	} else {
-		b.WriteString("\tvar da sqlcx.Args\n")
+		b.WriteString("\tvar da runtime.Args\n")
 	}
 
 	if aq.Directives.Select {
@@ -1026,14 +1030,14 @@ func writeBuildSQLFunc(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, method
 			fmt.Fprintf(b, "\tsb.WriteString(%q)\n", seg.Text)
 
 		case SegSelect:
-			fmt.Fprintf(b, "\tselSQL, err := sqlcx.AssembleSelect(selCols, %sSelectExprs[:], %q, %q)\n", lowerFirst(qName), aq.DefaultSelectSQL, methodName)
+			fmt.Fprintf(b, "\tselSQL, err := runtime.AssembleSelect(selCols, %sSelectExprs[:], %q, %q)\n", lowerFirst(qName), aq.DefaultSelectSQL, methodName)
 			b.WriteString("\tif err != nil {\n\t\treturn \"\", nil, nil, err\n\t}\n")
 			b.WriteString("\tsb.WriteString(selSQL)\n")
 
 		case SegSet:
 			fixedArg := "nil"
 			if len(aq.FixedSets) > 0 {
-				b.WriteString("\tfixedSets := []sqlcx.FixedSet{\n")
+				b.WriteString("\tfixedSets := []runtime.FixedSet{\n")
 				for _, fs := range aq.FixedSets {
 					if len(fs.Parts) == 0 {
 						fmt.Fprintf(b, "\t\t{Col: %q, Expr: %q},\n", fs.Col, fs.Expr)
@@ -1057,7 +1061,7 @@ func writeBuildSQLFunc(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, method
 				b.WriteString("\t}\n")
 				fixedArg = "fixedSets"
 			}
-			fmt.Fprintf(b, "\tsetClause, err := sqlcx.AssembleSet(%s, arg.%s, da.Add)\n", fixedArg, aq.SetParamField)
+			fmt.Fprintf(b, "\tsetClause, err := runtime.AssembleSet(%s, arg.%s, da.Add)\n", fixedArg, aq.SetParamField)
 			b.WriteString("\tif err != nil {\n")
 			if aq.Directives.Select {
 				b.WriteString("\t\treturn \"\", nil, nil, err\n")
@@ -1069,10 +1073,10 @@ func writeBuildSQLFunc(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, method
 
 		case SegFilter:
 			slot := aq.FilterSlots[seg.SlotIndex]
-			fmt.Fprintf(b, "\tsb.WriteString(sqlcx.BuildWhere(arg.%s, da.Add))\n", slot.GoFieldName)
+			fmt.Fprintf(b, "\tsb.WriteString(runtime.BuildWhere(arg.%s, da.Add))\n", slot.GoFieldName)
 
 		case SegOrder:
-			fmt.Fprintf(b, "\tsb.WriteString(sqlcx.AssembleOrder(arg.%s, %q))\n", aq.OrderByParamField, aq.FallbackOrderSQL)
+			fmt.Fprintf(b, "\tsb.WriteString(runtime.AssembleOrder(arg.%s, %q))\n", aq.OrderByParamField, aq.FallbackOrderSQL)
 		}
 	}
 
@@ -1380,7 +1384,7 @@ func writeScanRow(b *bytes.Buffer, aq *AnalyzedQuery, scannerVar, itemVar, qName
 		fmt.Fprintf(b, "%s} else {\n", indent)
 		fmt.Fprintf(b, "%s\tdest := make([]any, len(selCols))\n", indent)
 		fmt.Fprintf(b, "%s\tfor idx, col := range selCols {\n", indent)
-		fmt.Fprintf(b, "%s\t\tswitch sqlcx.ColID(col) {\n", indent)
+		fmt.Fprintf(b, "%s\t\tswitch runtime.ColID(col) {\n", indent)
 		colConstPrefix := lowerFirst(qName) + "Col"
 		for _, sc := range aq.SelectCols {
 			fmt.Fprintf(b, "%s\t\tcase %s%s:\n%s\t\t\tdest[idx] = %s\n", indent, colConstPrefix, sc.GoName, indent, destFor(sc))
@@ -1472,7 +1476,7 @@ func writeSingleColHelper(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, met
 			return
 		}
 		fmt.Fprintf(b, "%svar scanDest any = &v\n", indent)
-		fmt.Fprintf(b, "%sswitch sqlcx.ColID(col) {\n", indent)
+		fmt.Fprintf(b, "%sswitch runtime.ColID(col) {\n", indent)
 		var arrCases []string
 		for _, sc := range aq.SelectCols {
 			if sc.Type.NeedsPQArray {
