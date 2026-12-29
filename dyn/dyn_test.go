@@ -1353,63 +1353,6 @@ func combineGenericFilter[S any](base sqlcx.Filter[S], extra ...sqlcx.Filter[S])
 	return sqlcx.And(all...)
 }
 
-type orderedPageField[S, T any] interface {
-	Eq(T) sqlcx.Filter[S]
-	Gt(T) sqlcx.Filter[S]
-	Lt(T) sqlcx.Filter[S]
-	Bind(T) sqlcx.TupleValue[S]
-}
-
-type testPageToken[S any] struct {
-	bound sqlcx.TupleValue[S]
-	eq    sqlcx.Filter[S]
-	after sqlcx.Filter[S]
-	desc  bool
-}
-
-func newTestPageToken[S, T any](col orderedPageField[S, T], v T) testPageToken[S] {
-	return testPageToken[S]{bound: col.Bind(v), eq: col.Eq(v), after: col.Gt(v)}
-}
-
-func newTestPageTokenDesc[S, T any](col orderedPageField[S, T], v T) testPageToken[S] {
-	return testPageToken[S]{bound: col.Bind(v), eq: col.Eq(v), after: col.Lt(v), desc: true}
-}
-
-func testPaginationPredicate[S any](tokens ...testPageToken[S]) sqlcx.Filter[S] {
-	if len(tokens) == 0 {
-		return sqlcx.True[S]()
-	}
-	asc, desc := 0, 0
-	for _, t := range tokens {
-		if t.desc {
-			desc++
-		} else {
-			asc++
-		}
-	}
-	if asc == 0 || desc == 0 {
-		vals := make([]sqlcx.TupleValue[S], len(tokens))
-		for i, t := range tokens {
-			vals[i] = t.bound
-		}
-		if asc > 0 {
-			return sqlcx.TupleGt(vals...)
-		}
-		return sqlcx.TupleLt(vals...)
-	}
-	var branches []sqlcx.Filter[S]
-	var prev []sqlcx.Filter[S]
-	for _, t := range tokens {
-		if len(prev) == 0 {
-			branches = append(branches, t.after)
-		} else {
-			branches = append(branches, sqlcx.And(append(append([]sqlcx.Filter[S](nil), prev...), t.after)...))
-		}
-		prev = append(prev, t.eq)
-	}
-	return sqlcx.Or(branches...)
-}
-
 func TestGenericFilterHelper(t *testing.T) {
 	f := ListCredentialsFields
 	flt := combineGenericFilter(f.Published.Eq(true), sqlcx.Or(f.Void.Eq(false), f.RecipientEmail.Eq("x@y.com")))
@@ -1429,10 +1372,7 @@ func TestGenericFilterHelper(t *testing.T) {
 	qAsc, argsAsc, _, err := buildListCredentialsSQL(ListCredentialsParams{
 		Published: true,
 		Limit:     10,
-		Filter: testPaginationPredicate(
-			newTestPageToken(f.ViewCount, int64(42)),
-			newTestPageToken(f.ID, "crd_1"),
-		),
+		Filter:    f.Paginate(f.ViewCount.PageAsc(42), f.ID.PageAsc("crd_1")),
 	}, nil)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
@@ -1444,11 +1384,8 @@ func TestGenericFilterHelper(t *testing.T) {
 	// Mixed DESC + ASC cursor uses OR/AND expansion on joined table alias fields too.
 	jf := ListCredentialsWithAccountFields
 	qMixed, argsMixed, _, err := buildListCredentialsWithAccountSQL(ListCredentialsWithAccountParams{
-		Limit: 10,
-		Filter: testPaginationPredicate(
-			newTestPageTokenDesc(jf.A.OrgName, "Acme"),
-			newTestPageToken(jf.C.ID, "crd_9"),
-		),
+		Limit:  10,
+		Filter: jf.Paginate(jf.A.OrgName.PageDesc("Acme"), jf.C.ID.PageAsc("crd_9")),
 	}, nil)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
@@ -1473,11 +1410,11 @@ func TestGenericFilterHelper(t *testing.T) {
 		t.Fatalf("unexpected built-in Paginate SQL=%s args=%#v", qBuiltIn, argsBuiltIn)
 	}
 
-	// Direct f.TupleLt without generic helper.
+	// Uniform DESC cursor uses PostgreSQL tuple comparison: (c.view_count, c.id) < ($3, $4).
 	qDirect, argsDirect, _, err := buildListCredentialsSQL(ListCredentialsParams{
 		Published: true,
 		Limit:     10,
-		Filter:    f.TupleLt(f.ViewCount.Bind(7), f.ID.Bind("crd_2")),
+		Filter:    f.Paginate(f.ViewCount.PageDesc(7), f.ID.PageDesc("crd_2")),
 	}, nil)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)

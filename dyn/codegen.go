@@ -424,10 +424,6 @@ func initNamespaceUsed(hasFilter bool) map[string]bool {
 		used["Not"] = true
 		used["True"] = true
 		used["False"] = true
-		used["TupleGt"] = true
-		used["TupleGte"] = true
-		used["TupleLt"] = true
-		used["TupleLte"] = true
 		used["Paginate"] = true
 	}
 	return used

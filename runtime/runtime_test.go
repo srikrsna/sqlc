@@ -88,90 +88,6 @@ func TestRuntimeFiltersAndCombinators(t *testing.T) {
 	}
 }
 
-func TestRuntimeTupleComparisons(t *testing.T) {
-	var comb runtime.Combinators[testScope]
-	id := runtime.NewText[testScope]("id")
-	score := runtime.NewOrdered[testScope, int64]("score")
-
-	// Multi-column tuple comparisons.
-	tests := []struct {
-		name     string
-		pred     runtime.Filter[testScope]
-		wantSQL  string
-		wantArgs []any
-	}{
-		{
-			name:     "TupleGt",
-			pred:     runtime.TupleGt(score.Bind(10), id.Bind("a")),
-			wantSQL:  "((score, id) > ($1, $2))",
-			wantArgs: []any{int64(10), "a"},
-		},
-		{
-			name:     "TupleGte",
-			pred:     comb.TupleGte(score.Bind(10), id.Bind("a")),
-			wantSQL:  "((score, id) >= ($1, $2))",
-			wantArgs: []any{int64(10), "a"},
-		},
-		{
-			name:     "TupleLt",
-			pred:     runtime.TupleLt(score.Bind(10), id.Bind("a")),
-			wantSQL:  "((score, id) < ($1, $2))",
-			wantArgs: []any{int64(10), "a"},
-		},
-		{
-			name:     "TupleLte",
-			pred:     comb.TupleLte(score.Bind(10), id.Bind("a")),
-			wantSQL:  "((score, id) <= ($1, $2))",
-			wantArgs: []any{int64(10), "a"},
-		},
-		{
-			name:     "SingleElement",
-			pred:     comb.TupleGt(id.Bind("z")),
-			wantSQL:  "(id > $1)",
-			wantArgs: []any{"z"},
-		},
-		{
-			name:    "EmptyFailsClosed",
-			pred:    runtime.TupleGt[testScope](),
-			wantSQL: "FALSE",
-		},
-		{
-			name:    "ZeroValueFailsClosed",
-			pred:    runtime.TupleLt(score.Bind(1), runtime.TupleValue[testScope]{}),
-			wantSQL: "FALSE",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			da := runtime.NewArgs()
-			got := runtime.BuildWhere(tc.pred, da.Add)
-			if got != tc.wantSQL {
-				t.Fatalf("got SQL %q, want %q", got, tc.wantSQL)
-			}
-			args := da.Values()
-			if len(args) != len(tc.wantArgs) {
-				t.Fatalf("got args %#v, want %#v", args, tc.wantArgs)
-			}
-			for i := range args {
-				if args[i] != tc.wantArgs[i] {
-					t.Fatalf("arg[%d] = %#v, want %#v", i, args[i], tc.wantArgs[i])
-				}
-			}
-		})
-	}
-
-	// Mutating the input slice after constructing the filter must not affect rendered SQL.
-	vals := []runtime.TupleValue[testScope]{score.Bind(1), id.Bind("a")}
-	pred := runtime.TupleGt(vals...)
-	vals[0] = score.Bind(999)
-	da := runtime.NewArgs()
-	_ = runtime.BuildWhere(pred, da.Add)
-	if da.Values()[0] != int64(1) {
-		t.Fatalf("expected defensive copy, got %#v", da.Values())
-	}
-}
-
 func TestRuntimePaginate(t *testing.T) {
 	var comb runtime.Combinators[testScope]
 	id := runtime.NewPage[testScope, string]("id")
@@ -189,6 +105,12 @@ func TestRuntimePaginate(t *testing.T) {
 			name:    "Empty",
 			pred:    runtime.Paginate[testScope](),
 			wantSQL: "(TRUE)",
+		},
+		{
+			name:     "SingleAsc",
+			pred:     comb.Paginate(id.PageAsc("z")),
+			wantSQL:  "(id > $1)",
+			wantArgs: []any{"z"},
 		},
 		{
 			name:     "AllAscTuple",

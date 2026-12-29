@@ -12,7 +12,6 @@ type scope struct{}
 
 func TestPublicAPI(t *testing.T) {
 	id := runtime.NewText[scope]("id")
-	score := runtime.NewOrdered[scope, int64]("score")
 	scorePage := runtime.NewPage[scope, int64]("score")
 	idPage := runtime.NewPage[scope, string]("id")
 	ord := runtime.NewOrder[scope]("score")
@@ -28,17 +27,15 @@ func TestPublicAPI(t *testing.T) {
 		t.Fatalf("combinators SQL = %q", got)
 	}
 
-	// Tuple helpers.
+	// Paginate helper (uniform ASC/DESC uses tuple comparison; mixed uses OR/AND).
 	for _, tc := range []struct {
 		name string
 		f    sqlcx.Filter[scope]
 		want string
 	}{
-		{"Gt", sqlcx.TupleGt(score.Bind(1), id.Bind("a")), "((score, id) > ($1, $2))"},
-		{"Gte", sqlcx.TupleGte(score.Bind(1), id.Bind("a")), "((score, id) >= ($1, $2))"},
-		{"Lt", sqlcx.TupleLt(score.Bind(1), id.Bind("a")), "((score, id) < ($1, $2))"},
-		{"Lte", sqlcx.TupleLte(score.Bind(1), id.Bind("a")), "((score, id) <= ($1, $2))"},
-		{"Paginate", sqlcx.Paginate(scorePage.Page(1, sqlcx.Desc), idPage.Page("a", sqlcx.Asc)), "((score < $1) OR ((score = $2) AND (id > $3)))"},
+		{"AscTuple", sqlcx.Paginate(scorePage.PageAsc(1), idPage.PageAsc("a")), "((score, id) > ($1, $2))"},
+		{"DescTuple", sqlcx.Paginate(scorePage.PageDesc(1), idPage.PageDesc("a")), "((score, id) < ($1, $2))"},
+		{"Mixed", sqlcx.Paginate(scorePage.Page(1, sqlcx.Desc), idPage.Page("a", sqlcx.Asc)), "((score < $1) OR ((score = $2) AND (id > $3)))"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var a runtime.Args

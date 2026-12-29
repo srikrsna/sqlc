@@ -24,8 +24,6 @@ type (
 	Column[Scope any] = runtime.Column[Scope]
 	// TypedSelect associates a selectable column handle with its Go scan result type T.
 	TypedSelect[T any] = runtime.TypedSelect[T]
-	// TupleValue binds a query-scoped ordered column to a typed value for tuple comparisons.
-	TupleValue[Scope any] = runtime.TupleValue[Scope]
 	// PageToken represents a single column and cursor value in keyset pagination.
 	PageToken[Scope any] = runtime.PageToken[Scope]
 )
@@ -55,18 +53,6 @@ func Or[S any](preds ...Filter[S]) Filter[S] { return runtime.Or(preds...) }
 
 // Not negates a predicate with SQL NOT.
 func Not[S any](pred Filter[S]) Filter[S] { return runtime.Not(pred) }
-
-// TupleGt builds a PostgreSQL row-constructor greater-than comparison: (c1, c2) > ($1, $2).
-func TupleGt[S any](vals ...TupleValue[S]) Filter[S] { return runtime.TupleGt(vals...) }
-
-// TupleGte builds a PostgreSQL row-constructor greater-than-or-equal comparison: (c1, c2) >= ($1, $2).
-func TupleGte[S any](vals ...TupleValue[S]) Filter[S] { return runtime.TupleGte(vals...) }
-
-// TupleLt builds a PostgreSQL row-constructor less-than comparison: (c1, c2) < ($1, $2).
-func TupleLt[S any](vals ...TupleValue[S]) Filter[S] { return runtime.TupleLt(vals...) }
-
-// TupleLte builds a PostgreSQL row-constructor less-than-or-equal comparison: (c1, c2) <= ($1, $2).
-func TupleLte[S any](vals ...TupleValue[S]) Filter[S] { return runtime.TupleLte(vals...) }
 
 // Paginate builds a keyset pagination predicate from ordered cursor tokens.
 func Paginate[S any](tokens ...PageToken[S]) Filter[S] { return runtime.Paginate(tokens...) }

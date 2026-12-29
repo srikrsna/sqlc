@@ -36,7 +36,7 @@ sqlc generate (protobuf GenerateRequest on stdin)
 
 ## Key Directories
 
-- `sqlcx.go` / `sqlcx_test.go` — Zero-dependency user-facing root package (`package sqlcx`, imported as `github.com/srikrsna/sqlc`) exporting only application-facing types (`ErrEmptyUpdate`, `Filter[S]`, `Order[S]`, `OrderDir`, `Set[S]`, `Column[S]`, `TypedSelect[T]`, `TupleValue[S]`, `PageToken[S]`) and top-level combinators (`And`/`Or`/`Not`/`True`/`False`/`TupleGt`/`TupleGte`/`TupleLt`/`TupleLte`/`Paginate`).
+- `sqlcx.go` / `sqlcx_test.go` — Zero-dependency user-facing root package (`package sqlcx`, imported as `github.com/srikrsna/sqlc`) exporting only application-facing types (`ErrEmptyUpdate`, `Filter[S]`, `Order[S]`, `OrderDir`, `Set[S]`, `Column[S]`, `TypedSelect[T]`, `PageToken[S]`) and top-level combinators (`And`/`Or`/`Not`/`True`/`False`/`Paginate`).
 - `runtime/` — Generated-code-only subpackage (`package runtime`, imported as `github.com/srikrsna/sqlc/runtime`) owning `Combinators[S]`, operator handle structs (`*Ops`, `PageOps`, `NullPageOps`, `SelectCol`), `New*` constructors, `Args`, `FixedSet`, `ColID`, `BuildWhere`, and `AssembleSelect`/`Set`/`Order`.
 - `cmd/sqlc-gen-dyn/` — Thin plugin binary entrypoint (`main.go`) invoking `plugin-sdk-go/codegen.Run(dyn.Generate)`.
 - `dyn/` — Core codegen library package implementing directive parsing, option loading, catalog/type resolution, PostgreSQL AST analysis, Go code generation, and all tests (`package dyn_test`).

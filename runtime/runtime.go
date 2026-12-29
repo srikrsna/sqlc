@@ -235,19 +235,18 @@ func Not[S any](pred Filter[S]) Filter[S] {
 	}
 }
 
-// TupleValue binds a query-scoped ordered column to a typed value for PostgreSQL
-// row-constructor comparisons such as (col1, col2) > ($1, $2).
-// Construct values via an ordered field handle's Bind method.
-type TupleValue[Scope any] struct {
+// tupleValue binds an ordered column to a typed value for PostgreSQL row-constructor
+// comparisons emitted internally by Paginate.
+type tupleValue[Scope any] struct {
 	col string
 	val any
 }
 
-func tupleCmp[S any](op string, vals []TupleValue[S]) Filter[S] {
+func tupleCmp[S any](op string, vals []tupleValue[S]) Filter[S] {
 	if len(vals) == 0 {
 		return Filter[S]{}
 	}
-	cp := make([]TupleValue[S], len(vals))
+	cp := make([]tupleValue[S], len(vals))
 	for i, v := range vals {
 		if v.col == "" {
 			return Filter[S]{}
@@ -283,27 +282,11 @@ func tupleCmp[S any](op string, vals []TupleValue[S]) Filter[S] {
 	}
 }
 
-// TupleGt builds a PostgreSQL row-constructor greater-than comparison: (c1, c2) > ($1, $2).
-// Empty or zero-value elements fail closed to FALSE.
-func TupleGt[S any](vals ...TupleValue[S]) Filter[S] { return tupleCmp(">", vals) }
-
-// TupleGte builds a PostgreSQL row-constructor greater-than-or-equal comparison: (c1, c2) >= ($1, $2).
-// Empty or zero-value elements fail closed to FALSE.
-func TupleGte[S any](vals ...TupleValue[S]) Filter[S] { return tupleCmp(">=", vals) }
-
-// TupleLt builds a PostgreSQL row-constructor less-than comparison: (c1, c2) < ($1, $2).
-// Empty or zero-value elements fail closed to FALSE.
-func TupleLt[S any](vals ...TupleValue[S]) Filter[S] { return tupleCmp("<", vals) }
-
-// TupleLte builds a PostgreSQL row-constructor less-than-or-equal comparison: (c1, c2) <= ($1, $2).
-// Empty or zero-value elements fail closed to FALSE.
-func TupleLte[S any](vals ...TupleValue[S]) Filter[S] { return tupleCmp("<=", vals) }
-
 // PageToken represents a single column and cursor value in keyset pagination.
 // Construct tokens via a field handle's PageAsc, PageDesc, or Page method.
 type PageToken[Scope any] struct {
 	valid bool
-	bound TupleValue[Scope]
+	bound tupleValue[Scope]
 	eq    Filter[Scope]
 	after Filter[Scope]
 	desc  bool
@@ -328,7 +311,7 @@ func (p PageOps[S, T]) PageAsc(v T) PageToken[S] {
 	ord := OrderedOps[S, T]{EqOps: EqOps[S, T]{col: p.col}}
 	return PageToken[S]{
 		valid: true,
-		bound: ord.Bind(v),
+		bound: tupleValue[S]{col: p.col, val: v},
 		eq:    ord.Eq(v),
 		after: ord.Gt(v),
 		tuple: true,
@@ -343,7 +326,7 @@ func (p PageOps[S, T]) PageDesc(v T) PageToken[S] {
 	ord := OrderedOps[S, T]{EqOps: EqOps[S, T]{col: p.col}}
 	return PageToken[S]{
 		valid: true,
-		bound: ord.Bind(v),
+		bound: tupleValue[S]{col: p.col, val: v},
 		eq:    ord.Eq(v),
 		after: ord.Lt(v),
 		desc:  true,
@@ -437,14 +420,14 @@ func Paginate[S any](tokens ...PageToken[S]) Filter[S] {
 		}
 	}
 	if allTuple && (asc == 0 || desc == 0) {
-		vals := make([]TupleValue[S], len(tokens))
+		vals := make([]tupleValue[S], len(tokens))
 		for i, t := range tokens {
 			vals[i] = t.bound
 		}
 		if asc > 0 {
-			return TupleGt(vals...)
+			return tupleCmp(">", vals)
 		}
-		return TupleLt(vals...)
+		return tupleCmp("<", vals)
 	}
 	branches := make([]Filter[S], 0, len(tokens))
 	prev := make([]Filter[S], 0, len(tokens))
@@ -465,8 +448,7 @@ func Paginate[S any](tokens ...PageToken[S]) Filter[S] {
 }
 
 // Combinators is embedded into generated query Fields structs to provide
-// query-scoped boolean combinators (And, Or, Not, True, False), tuple comparisons,
-// and keyset pagination.
+// query-scoped boolean combinators (And, Or, Not, True, False) and keyset pagination.
 type Combinators[S any] struct{}
 
 func (Combinators[S]) True() Filter[S]                           { return True[S]() }
@@ -474,10 +456,6 @@ func (Combinators[S]) False() Filter[S]                          { return False[
 func (Combinators[S]) And(preds ...Filter[S]) Filter[S]          { return And(preds...) }
 func (Combinators[S]) Or(preds ...Filter[S]) Filter[S]           { return Or(preds...) }
 func (Combinators[S]) Not(pred Filter[S]) Filter[S]              { return Not(pred) }
-func (Combinators[S]) TupleGt(vals ...TupleValue[S]) Filter[S]   { return TupleGt(vals...) }
-func (Combinators[S]) TupleGte(vals ...TupleValue[S]) Filter[S]  { return TupleGte(vals...) }
-func (Combinators[S]) TupleLt(vals ...TupleValue[S]) Filter[S]   { return TupleLt(vals...) }
-func (Combinators[S]) TupleLte(vals ...TupleValue[S]) Filter[S]  { return TupleLte(vals...) }
 func (Combinators[S]) Paginate(tokens ...PageToken[S]) Filter[S] { return Paginate(tokens...) }
 
 var likeReplacer = strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_")
@@ -731,12 +709,6 @@ func (h OrderedOps[S, T]) Lte(v T) Filter[S] {
 		valid: true,
 		build: func(nextArg func(any) string) string { return h.col + " <= " + nextArg(v) },
 	}
-}
-
-// Bind pairs this column with v for use in PostgreSQL row-constructor comparisons
-// (TupleGt, TupleGte, TupleLt, TupleLte).
-func (h OrderedOps[S, T]) Bind(v T) TupleValue[S] {
-	return TupleValue[S]{col: h.col, val: v}
 }
 
 // TextOps adds string matching predicates (Contains, HasPrefix, Like, ILike, EqualFold) to OrderedOps.
