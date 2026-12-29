@@ -1,6 +1,6 @@
 module github.com/srikrsna/sqlc
 
-go 1.27.3
+go 1.27.0
 
 require (
 	github.com/jinzhu/inflection v1.0.0
