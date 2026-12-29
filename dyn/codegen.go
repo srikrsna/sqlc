@@ -74,9 +74,43 @@ func Generate(ctx context.Context, req *plugin.GenerateRequest) (*plugin.Generat
 
 	resp := &plugin.GenerateResponse{}
 
+	// Compute collision-free output filenames (disambiguating identical basenames in different subdirectories).
+	outNames := make(map[string]string, len(fileOrder))
+	baseCounts := map[string]int{}
+	for _, srcFile := range fileOrder {
+		baseCounts[dynOutputFilename(srcFile, opts.OutputFilesSuffix)]++
+	}
+	usedOut := map[string]bool{}
+	for _, srcFile := range fileOrder {
+		name := dynOutputFilename(srcFile, opts.OutputFilesSuffix)
+		if baseCounts[name] > 1 {
+			dir := filepath.Dir(srcFile)
+			if dir != "" && dir != "." {
+				prefix := sanitizePkgIdent(strings.ReplaceAll(filepath.ToSlash(dir), "/", "_"))
+				name = prefix + "_" + name
+			}
+		}
+		if usedOut[name] {
+			ext := ".go"
+			if strings.HasSuffix(name, ".sql.go") {
+				ext = ".sql.go"
+			}
+			stem := strings.TrimSuffix(name, ext)
+			for n := 2; ; n++ {
+				cand := fmt.Sprintf("%s_%d%s", stem, n, ext)
+				if !usedOut[cand] {
+					name = cand
+					break
+				}
+			}
+		}
+		usedOut[name] = true
+		outNames[srcFile] = name
+	}
+
 	// Emit one companion file per source .sql file containing dynamic queries.
 	for _, srcFile := range fileOrder {
-		outName := dynOutputFilename(srcFile, opts.OutputFilesSuffix)
+		outName := outNames[srcFile]
 		src, err := generateQueryFile(srcFile, byFile[srcFile], opts)
 		if err != nil {
 			return nil, fmt.Errorf("generate %s: %w", outName, err)
@@ -100,21 +134,186 @@ func dynOutputFilename(srcFile, suffix string) string {
 	return stem + suffix + ".go"
 }
 
-// generateQueryFile emits the companion dynamic Go code for all dynamic queries in one .sql file.
-func generateQueryFile(srcFile string, queries []*AnalyzedQuery, opts *Options) ([]byte, error) {
-	imports := map[string]string{
-		"context":         "",
-		"strings":         "",
-		PublicImportPath:  PublicPackageName,
-		RuntimeImportPath: "",
+type importSpec struct {
+	path       string
+	alias      string // empty if default package name matches without alias
+	localIdent string
+}
+
+// reservedLocalIdents are parameter/local variable names used inside generated functions
+// and method bodies; user override packages whose local identifier matches one of these
+// are automatically given a unique non-shadowing import alias.
+var reservedLocalIdents = map[string]bool{
+	"ctx": true, "db": true, "arg": true, "p": true, "q": true, "i": true, "f": true,
+	"da": true, "sb": true, "row": true, "rows": true, "res": true, "result": true,
+	"items": true, "err": true, "zero": true, "dest": true, "selCols": true,
+	"selExprs": true, "fixedSets": true,
+}
+
+type fileImportRegistry struct {
+	entries    []importSpec
+	byKey      map[string]importSpec // path+"\x00"+desiredIdent -> spec
+	identOwner map[string]string     // localIdent -> path
+}
+
+func newFileImportRegistry(opts *Options) *fileImportRegistry {
+	reg := &fileImportRegistry{
+		byKey:      map[string]importSpec{},
+		identOwner: map[string]string{},
 	}
+	reg.registerBase("context", "", "context")
+	reg.registerBase("strings", "", "strings")
+	reg.registerBase(PublicImportPath, PublicPackageName, PublicPackageName)
+	reg.registerBase(RuntimeImportPath, "", "runtime")
 	if opts.WrapErrors {
-		imports["fmt"] = ""
+		reg.registerBase("fmt", "", "fmt")
+	}
+	return reg
+}
+
+func (r *fileImportRegistry) registerBase(path, alias, localIdent string) {
+	key := path + "\x00" + localIdent
+	spec := importSpec{path: path, alias: alias, localIdent: localIdent}
+	r.entries = append(r.entries, spec)
+	r.byKey[key] = spec
+	r.identOwner[localIdent] = path
+}
+
+func (r *fileImportRegistry) register(path, explicitAlias string) (origIdent, finalIdent string) {
+	origIdent = importLocalIdent(path, explicitAlias)
+	key := path + "\x00" + origIdent
+	if existing, ok := r.byKey[key]; ok {
+		return origIdent, existing.localIdent
 	}
 
-	// Collect all required imports (and optional custom aliases) from all queries in this file.
+	candidate := origIdent
+	needAlias := explicitAlias != "" || candidate != filepath.Base(path)
+	if owner, taken := r.identOwner[candidate]; (taken && owner != path) || (reservedLocalIdents[candidate] && path != "database/sql") {
+		needAlias = true
+		for n := 1; ; n++ {
+			c := fmt.Sprintf("%s%d", origIdent, n)
+			if _, ok := r.identOwner[c]; !ok && !reservedLocalIdents[c] {
+				candidate = c
+				break
+			}
+		}
+	}
+	alias := ""
+	if needAlias || candidate != filepath.Base(path) {
+		alias = candidate
+	}
+	// Preserve canonical unaliased standard imports (e.g. database/sql, encoding/json, github.com/lib/pq).
+	if explicitAlias == "" && candidate == origIdent && (path == "database/sql" || path == "encoding/json" || path == "time" || path == "net" || path == "net/netip" || path == "github.com/lib/pq" || path == "github.com/google/uuid" || path == "github.com/sqlc-dev/pqtype" || path == "github.com/jackc/pgx/v5/pgtype" || path == "github.com/jackc/pgx/v5/pgconn") {
+		alias = ""
+	}
+	spec := importSpec{path: path, alias: alias, localIdent: candidate}
+	r.entries = append(r.entries, spec)
+	r.byKey[key] = spec
+	r.identOwner[candidate] = path
+	return origIdent, candidate
+}
+
+func rewriteTypePkgRef(typ, oldIdent, newIdent string) string {
+	if oldIdent == newIdent || oldIdent == "" || typ == "" {
+		return typ
+	}
+	oldPrefix := oldIdent + "."
+	newPrefix := newIdent + "."
+	var sb strings.Builder
+	for i := 0; i < len(typ); {
+		if strings.HasPrefix(typ[i:], oldPrefix) {
+			prevIdent := i > 0 && (isGoIdentPart(typ[i-1]) || typ[i-1] == '.')
+			if !prevIdent {
+				sb.WriteString(newPrefix)
+				i += len(oldPrefix)
+				continue
+			}
+		}
+		sb.WriteByte(typ[i])
+		i++
+	}
+	return sb.String()
+}
+
+func isGoIdentPart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func registerTypeImports(ti *TypeInfo, reg *fileImportRegistry, opts *Options) {
+	for _, imp := range ti.Imports {
+		origIdent, finalIdent := reg.register(imp, ti.ImportAliases[imp])
+		if origIdent != finalIdent {
+			ti.FieldGoType = rewriteTypePkgRef(ti.FieldGoType, origIdent, finalIdent)
+			ti.BaseGoType = rewriteTypePkgRef(ti.BaseGoType, origIdent, finalIdent)
+			ti.ElemGoType = rewriteTypePkgRef(ti.ElemGoType, origIdent, finalIdent)
+		}
+	}
+	if ti.NeedsPQArray {
+		reg.register("github.com/lib/pq", "")
+	}
+}
+
+func registerQueryImports(aq *AnalyzedQuery, opts *Options, reg *fileImportRegistry) {
+	if aq.Query.GetCmd() == ":execresult" {
+		if opts.isPGX() {
+			reg.register("github.com/jackc/pgx/v5/pgconn", "")
+		} else {
+			reg.register("database/sql", "")
+		}
+	}
+	for i := range aq.StaticParams {
+		registerTypeImports(&aq.StaticParams[i].Type, reg, opts)
+	}
+	for i := range aq.SelectCols {
+		oldField := aq.SelectCols[i].Type.FieldGoType
+		registerTypeImports(&aq.SelectCols[i].Type, reg, opts)
+		if aq.SelectCols[i].Type.FieldGoType != oldField {
+			if aq.ReturnKind == ReturnScalar && i == 0 {
+				aq.ReturnType = aq.SelectCols[i].Type.FieldGoType
+			}
+			for j := range aq.RowFields {
+				if aq.RowFields[j].Name == aq.SelectCols[i].FieldPath {
+					aq.RowFields[j].Type = aq.SelectCols[i].Type.FieldGoType
+				}
+			}
+		}
+		if aq.SelectCols[i].EmbedGroup != nil {
+			registerTypeImports(&aq.SelectCols[i].ModelFieldType, reg, opts)
+		}
+	}
+	seenTables := map[*ScopeTable]bool{}
+	registerScopeTable := func(st *ScopeTable) {
+		if seenTables[st] {
+			return
+		}
+		seenTables[st] = true
+		for i := range st.Columns {
+			registerTypeImports(&st.Columns[i].Type, reg, opts)
+		}
+	}
+	for _, st := range aq.OuterTables {
+		registerScopeTable(st)
+	}
+	for _, slot := range aq.FilterSlots {
+		for _, st := range slot.Tables {
+			registerScopeTable(st)
+		}
+		for i := range slot.ExtraCols {
+			registerTypeImports(&slot.ExtraCols[i].Type, reg, opts)
+		}
+	}
+	for i := range aq.UpdateCols {
+		registerTypeImports(&aq.UpdateCols[i].Type, reg, opts)
+	}
+}
+
+// generateQueryFile emits the companion dynamic Go code for all dynamic queries in one .sql file.
+func generateQueryFile(srcFile string, queries []*AnalyzedQuery, opts *Options) ([]byte, error) {
+	reg := newFileImportRegistry(opts)
+
+	// Collect all required imports and resolve any package identifier collisions or shadowing.
 	for _, aq := range queries {
-		collectQueryImports(aq, opts, imports)
+		registerQueryImports(aq, opts, reg)
 	}
 
 	var body bytes.Buffer
@@ -124,7 +323,7 @@ func generateQueryFile(srcFile string, queries []*AnalyzedQuery, opts *Options) 
 		}
 	}
 
-	// Prune any optional imports not actually referenced as package selectors in Go AST.
+	// Prune any optional imports not actually referenced as unbound package selectors in Go AST.
 	bodyStr := body.String()
 	usedPkgs := collectUsedPackageIdents(opts.Package, bodyStr)
 
@@ -133,39 +332,54 @@ func generateQueryFile(srcFile string, queries []*AnalyzedQuery, opts *Options) 
 	fmt.Fprintf(&buf, "// source: %s\n\n", srcFile)
 	fmt.Fprintf(&buf, "package %s\n\n", opts.Package)
 
-	var stdImps, extImps []string
-	for imp, alias := range imports {
-		pkgIdent := importLocalIdent(imp, alias)
-		if !usedPkgs[pkgIdent] {
+	var stdImps, extImps []importSpec
+	seenOut := map[string]bool{}
+	for _, spec := range reg.entries {
+		if !usedPkgs[spec.localIdent] {
 			continue
 		}
-		if strings.Contains(imp, ".") {
-			extImps = append(extImps, imp)
+		dedupeKey := spec.alias + "\x00" + spec.path
+		if seenOut[dedupeKey] {
+			continue
+		}
+		seenOut[dedupeKey] = true
+		if strings.Contains(spec.path, ".") {
+			extImps = append(extImps, spec)
 		} else {
-			stdImps = append(stdImps, imp)
+			stdImps = append(stdImps, spec)
 		}
 	}
-	sort.Strings(stdImps)
-	sort.Strings(extImps)
+	sort.Slice(stdImps, func(i, j int) bool {
+		if stdImps[i].path != stdImps[j].path {
+			return stdImps[i].path < stdImps[j].path
+		}
+		return stdImps[i].alias < stdImps[j].alias
+	})
+	sort.Slice(extImps, func(i, j int) bool {
+		if extImps[i].path != extImps[j].path {
+			return extImps[i].path < extImps[j].path
+		}
+		return extImps[i].alias < extImps[j].alias
+	})
 
-	writeImpLine := func(imp string) {
-		if alias := imports[imp]; alias != "" {
-			fmt.Fprintf(&buf, "\t%s %q\n", alias, imp)
+	writeImpLine := func(spec importSpec) {
+		if spec.alias != "" {
+			fmt.Fprintf(&buf, "\t%s %q\n", spec.alias, spec.path)
 		} else {
-			fmt.Fprintf(&buf, "\t%q\n", imp)
+			fmt.Fprintf(&buf, "\t%q\n", spec.path)
 		}
 	}
 
 	if len(stdImps)+len(extImps) > 0 {
 		buf.WriteString("import (\n")
-		for _, imp := range stdImps {
-			writeImpLine(imp)
+		for _, spec := range stdImps {
+			writeImpLine(spec)
 		}
 		if len(stdImps) > 0 && len(extImps) > 0 {
 			buf.WriteByte('\n')
 		}
-		for _, imp := range extImps {
-			writeImpLine(imp)
+		for _, spec := range extImps {
+			writeImpLine(spec)
 		}
 		buf.WriteString(")\n\n")
 	}
@@ -177,52 +391,6 @@ func generateQueryFile(srcFile string, queries []*AnalyzedQuery, opts *Options) 
 		return nil, fmt.Errorf("format %s: %w\n%s", srcFile, err, buf.String())
 	}
 	return formatted, nil
-}
-
-func addTypeImports(ti TypeInfo, imps map[string]string) {
-	for _, imp := range ti.Imports {
-		alias := ti.ImportAliases[imp]
-		if existing, ok := imps[imp]; !ok || (existing == "" && alias != "") {
-			imps[imp] = alias
-		}
-	}
-	if ti.NeedsPQArray {
-		if _, ok := imps["github.com/lib/pq"]; !ok {
-			imps["github.com/lib/pq"] = ""
-		}
-	}
-}
-
-func collectQueryImports(aq *AnalyzedQuery, opts *Options, imps map[string]string) {
-	if aq.Query.GetCmd() == ":execresult" {
-		if opts.isPGX() {
-			imps["github.com/jackc/pgx/v5/pgconn"] = ""
-		} else {
-			imps["database/sql"] = ""
-		}
-	}
-	for _, sp := range aq.StaticParams {
-		addTypeImports(sp.Type, imps)
-	}
-	for _, sc := range aq.SelectCols {
-		addTypeImports(sc.Type, imps)
-		if sc.EmbedGroup != nil {
-			addTypeImports(sc.ModelFieldType, imps)
-		}
-	}
-	for _, slot := range aq.FilterSlots {
-		for _, st := range slot.Tables {
-			for _, c := range st.Columns {
-				addTypeImports(c.Type, imps)
-			}
-		}
-		for _, c := range slot.ExtraCols {
-			addTypeImports(c.Type, imps)
-		}
-	}
-	for _, uc := range aq.UpdateCols {
-		addTypeImports(uc.Type, imps)
-	}
 }
 
 func importLocalIdent(imp, alias string) string {
@@ -254,7 +422,10 @@ func collectUsedPackageIdents(pkgName, body string) map[string]bool {
 		if !ok {
 			return true
 		}
-		if id, ok := sel.X.(*ast.Ident); ok {
+		// Only treat unbound identifiers (Obj == nil) as package references so local
+		// variables/parameters (row, rows, f, arg, p, db, i, da, sb, q, res, result)
+		// never keep an unused import alive.
+		if id, ok := sel.X.(*ast.Ident); ok && id.Obj == nil {
 			used[id.Name] = true
 		}
 		return true
@@ -325,11 +496,13 @@ func writeAnalyzedQuery(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options) error
 		}
 		fmt.Fprintf(b, ")\n\n")
 
-		fmt.Fprintf(b, "var %sSelectExprs = [...]string{\n", lowerFirst(qName))
-		for _, sc := range aq.SelectCols {
-			fmt.Fprintf(b, "\t%s%s: %q,\n", colConstPrefix, sc.GoName, sc.SQLExpr)
+		if !aq.SelectHasLazyParam {
+			fmt.Fprintf(b, "var %sSelectExprs = [...]string{\n", lowerFirst(qName))
+			for _, sc := range aq.SelectCols {
+				fmt.Fprintf(b, "\t%s%s: %q,\n", colConstPrefix, sc.GoName, sc.SQLExpr)
+			}
+			fmt.Fprintf(b, "}\n\n")
 		}
-		fmt.Fprintf(b, "}\n\n")
 	}
 
 	for _, slot := range aq.FilterSlots {
@@ -387,21 +560,19 @@ func writeAnalyzedQuery(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options) error
 	}
 	b.WriteString("}\n\n")
 
-	// 4. Emit internal SQL builder helper function for this query (reused by main method & single-col helper).
+	// 5. Emit internal SQL builder helper function for this query.
 	writeBuildSQLFunc(b, aq, opts, methodName, paramsType)
 
-	// 5. Emit main companion method on *Queries.
+	// 6. Emit main companion method on *Queries.
 	writeMainMethod(b, aq, opts, methodName, paramsType)
-
-	// 6. If -- dynamic: select is enabled, emit generic single-column typed helper <QueryName>Col[T]().
-	if aq.Directives.Select {
-		writeSingleColHelper(b, aq, opts, methodName, paramsType)
-	}
 
 	return nil
 }
 
 func uniqueNamespaceFieldName(base string, used map[string]bool) string {
+	if base == "" || base == "_" {
+		base = "Col"
+	}
 	if !used[base] {
 		used[base] = true
 		return base
@@ -449,7 +620,7 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 		mainTables = primarySlot.Tables
 	} else if len(aq.OrderTables) > 0 {
 		mainTables = aq.OrderTables
-	} else if len(aq.OuterTables) > 0 {
+	} else if !aq.IsSetOp && len(aq.OuterTables) > 0 {
 		mainTables = aq.OuterTables
 	}
 
@@ -509,7 +680,7 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 	matchedUpdate := map[string]bool{}
 
 	if multiTable {
-		for _, st := range mainTables {
+		for tblIdx, st := range mainTables {
 			grp := tableGroupSpec{}
 			seenInGroup := map[string]bool{}
 			for i := range st.Columns {
@@ -529,6 +700,13 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 					fs.SelectScope = qScope
 					matchedSelect[sc.Index] = true
 				}
+				if aq.Directives.Update && (st.Alias == aq.UpdateTableAlias || (tblIdx == 0 && st.TableName == aq.UpdateTable)) {
+					if uc, ok := updByCol[col.DBName]; ok {
+						fs.UpdateCol = uc
+						fs.UpdateScope = qScope
+						matchedUpdate[uc.DBName] = true
+					}
+				}
 				if fs.FilterCol != nil || fs.OrderCol != nil || fs.SelectCol != nil || fs.UpdateCol != nil {
 					fs.GoName = uniqueNamespaceFieldName(fs.GoName, seenInGroup)
 					grp.Fields = append(grp.Fields, fs)
@@ -537,6 +715,27 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 			if len(grp.Fields) > 0 {
 				grp.GoName = uniqueNamespaceFieldName(StructName(st.Alias, opts), seenTop)
 				groups = append(groups, grp)
+			}
+		}
+
+		if aq.Directives.Update {
+			for i := range aq.UpdateCols {
+				uc := &aq.UpdateCols[i]
+				if matchedUpdate[uc.DBName] {
+					continue
+				}
+				fs := fieldSpec{
+					GoName:      uniqueNamespaceFieldName(uc.GoName, seenTop),
+					UpdateCol:   uc,
+					UpdateScope: qScope,
+				}
+				if sc, ok := selByAlias[uc.DBName]; ok && !matchedSelect[sc.Index] {
+					fs.SelectCol = sc
+					fs.SelectScope = qScope
+					matchedSelect[sc.Index] = true
+				}
+				topFields = append(topFields, fs)
+				matchedUpdate[uc.DBName] = true
 			}
 		}
 
@@ -678,7 +877,7 @@ func writeMainFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options)
 	if primarySlot != nil {
 		filterScope = qScope
 	}
-	writeFieldsStructAndVar(b, qName, fieldsTypeName, fieldsVarName, topFields, groups, filterScope)
+	writeFieldsStructAndVar(b, qName, fieldsTypeName, fieldsVarName, topFields, groups, filterScope, opts)
 }
 
 func writeSlotFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, slot *FilterSlot, opts *Options) {
@@ -730,23 +929,34 @@ func writeSlotFieldsNamespace(b *bytes.Buffer, aq *AnalyzedQuery, slot *FilterSl
 		})
 	}
 
-	writeFieldsStructAndVar(b, qName, fieldsTypeName, fieldsVarName, topFields, groups, slotScope)
+	writeFieldsStructAndVar(b, qName, fieldsTypeName, fieldsVarName, topFields, groups, slotScope, opts)
 }
 
-func writeFieldsStructAndVar(b *bytes.Buffer, qName, typeName, varName string, topFields []fieldSpec, groups []tableGroupSpec, filterScope string) {
+func writeFieldsStructAndVar(b *bytes.Buffer, qName, typeName, varName string, topFields []fieldSpec, groups []tableGroupSpec, filterScope string, opts *Options) {
 	fmt.Fprintf(b, "type %s struct {\n", typeName)
 	if filterScope != "" {
 		fmt.Fprintf(b, "\truntime.Combinators[%s]\n", filterScope)
 	}
 	for _, g := range groups {
-		fmt.Fprintf(b, "\t%s struct {\n", g.GoName)
+		var nonEmpty []fieldSpec
 		for _, fs := range g.Fields {
+			if fieldStructTypeExpr(fs) != "" {
+				nonEmpty = append(nonEmpty, fs)
+			}
+		}
+		if len(nonEmpty) == 0 {
+			continue
+		}
+		fmt.Fprintf(b, "\t%s struct {\n", g.GoName)
+		for _, fs := range nonEmpty {
 			fmt.Fprintf(b, "\t\t%s %s\n", fs.GoName, fieldStructTypeExpr(fs))
 		}
 		b.WriteString("\t}\n")
 	}
 	for _, fs := range topFields {
-		fmt.Fprintf(b, "\t%s %s\n", fs.GoName, fieldStructTypeExpr(fs))
+		if typ := fieldStructTypeExpr(fs); typ != "" {
+			fmt.Fprintf(b, "\t%s %s\n", fs.GoName, typ)
+		}
 	}
 	b.WriteString("}\n\n")
 
@@ -754,11 +964,17 @@ func writeFieldsStructAndVar(b *bytes.Buffer, qName, typeName, varName string, t
 	fmt.Fprintf(b, "var %s = func() (f %s) {\n", varName, typeName)
 	for _, g := range groups {
 		for _, fs := range g.Fields {
-			writeFieldInit(b, fmt.Sprintf("f.%s.%s", g.GoName, fs.GoName), qName, fs)
+			if fieldStructTypeExpr(fs) == "" {
+				continue
+			}
+			writeFieldInit(b, fmt.Sprintf("f.%s.%s", g.GoName, fs.GoName), qName, fs, opts)
 		}
 	}
 	for _, fs := range topFields {
-		writeFieldInit(b, fmt.Sprintf("f.%s", fs.GoName), qName, fs)
+		if fieldStructTypeExpr(fs) == "" {
+			continue
+		}
+		writeFieldInit(b, fmt.Sprintf("f.%s", fs.GoName), qName, fs, opts)
 	}
 	b.WriteString("\treturn f\n}()\n\n")
 }
@@ -767,15 +983,25 @@ func fieldStructTypeExpr(fs fieldSpec) string {
 	var embeds []string
 	if fs.FilterCol != nil {
 		embeds = append(embeds, filterEmbedTypes(fs.FilterScope, fs.FilterCol.Type)...)
+		if _, pageTI, ok := pageColSpec(fs); ok {
+			if pageTI.Nullable {
+				embeds = append(embeds, fmt.Sprintf("runtime.NullPageOps[%s, %s]", fs.FilterScope, pageTI.BaseGoType))
+			} else {
+				embeds = append(embeds, fmt.Sprintf("runtime.PageOps[%s, %s]", fs.FilterScope, pageTI.BaseGoType))
+			}
+		}
 	}
 	if fs.OrderCol != nil {
 		embeds = append(embeds, fmt.Sprintf("runtime.OrderOps[%s]", fs.OrderScope))
 	}
 	if fs.SelectCol != nil {
-		embeds = append(embeds, fmt.Sprintf("runtime.SelectCol[%s, %s]", fs.SelectScope, fs.SelectCol.Type.FieldGoType))
+		embeds = append(embeds, fmt.Sprintf("runtime.SelectCol[%s]", fs.SelectScope))
 	}
 	if fs.UpdateCol != nil {
 		embeds = append(embeds, updateEmbedTypes(fs.UpdateScope, fs.UpdateCol.Type)...)
+	}
+	if len(embeds) == 0 {
+		return ""
 	}
 	if len(embeds) == 1 {
 		return embeds[0]
@@ -783,19 +1009,48 @@ func fieldStructTypeExpr(fs fieldSpec) string {
 	return "struct{ " + strings.Join(embeds, "; ") + " }"
 }
 
+func isOrderedKind(k ColumnKind) bool {
+	switch k {
+	case KindText, KindInt, KindFloat, KindNumeric, KindTime:
+		return true
+	}
+	return false
+}
+
+// pageColSpec returns the SQL expression and TypeInfo for keyset pagination (PageOps/NullPageOps).
+// When a computed SELECT alias overrides OrderCol.SQLExpr on the same handle (e.g. lower(name)::text AS name),
+// pagination uses that same expression and output type so ORDER BY and Paginate stay consistent.
+func pageColSpec(fs fieldSpec) (string, TypeInfo, bool) {
+	if fs.FilterCol == nil {
+		return "", TypeInfo{}, false
+	}
+	expr := fs.FilterCol.SQLIdent
+	ti := fs.FilterCol.Type
+	if fs.OrderCol != nil && fs.OrderCol.SQLExpr != "" && fs.OrderCol.SQLExpr != fs.FilterCol.SQLIdent {
+		if fs.OrderCol.HasWindow || fs.OrderCol.HasAggregate {
+			return "", TypeInfo{}, false
+		}
+		expr = fs.OrderCol.SQLExpr
+		if fs.SelectCol != nil {
+			ti = fs.SelectCol.Type
+		}
+	}
+	if !isOrderedKind(ti.Kind) {
+		return "", TypeInfo{}, false
+	}
+	return expr, ti, true
+}
+
 func filterEmbedTypes(scope string, ti TypeInfo) []string {
 	var out []string
-	isOrdered := false
 	switch ti.Kind {
 	case KindText:
-		isOrdered = true
 		if ti.BaseGoType == "string" {
 			out = append(out, fmt.Sprintf("runtime.TextOps[%s]", scope))
 		} else {
 			out = append(out, fmt.Sprintf("runtime.OrderedOps[%s, %s]", scope, ti.BaseGoType))
 		}
 	case KindInt, KindFloat, KindNumeric, KindTime:
-		isOrdered = true
 		out = append(out, fmt.Sprintf("runtime.OrderedOps[%s, %s]", scope, ti.BaseGoType))
 	case KindBool, KindBytes:
 		out = append(out, fmt.Sprintf("runtime.EqOps[%s, %s]", scope, ti.BaseGoType))
@@ -805,6 +1060,8 @@ func filterEmbedTypes(scope string, ti TypeInfo) []string {
 		out = append(out, fmt.Sprintf("runtime.JSONOps[%s, %s]", scope, ti.BaseGoType))
 	case KindArray:
 		out = append(out, fmt.Sprintf("runtime.ArrayOps[%s, %s]", scope, ti.ElemGoType))
+	case KindOpaque:
+		// No equality/ordering/containment operators in PostgreSQL (e.g. json[], xml, point, polygon); only NullOps if nullable.
 	case KindUUID, KindEnum, KindOther:
 		if ti.IsArray {
 			out = append(out, fmt.Sprintf("runtime.ArrayEqOps[%s, %s]", scope, ti.BaseGoType))
@@ -815,14 +1072,11 @@ func filterEmbedTypes(scope string, ti TypeInfo) []string {
 	if ti.Nullable {
 		out = append(out, fmt.Sprintf("runtime.NullOps[%s]", scope))
 	}
-	if isOrdered {
-		if ti.Nullable {
-			out = append(out, fmt.Sprintf("runtime.NullPageOps[%s, %s]", scope, ti.BaseGoType))
-		} else {
-			out = append(out, fmt.Sprintf("runtime.PageOps[%s, %s]", scope, ti.BaseGoType))
-		}
-	}
 	return out
+}
+
+func supportsAddOps(ti TypeInfo) bool {
+	return ti.Kind == KindInt || ti.Kind == KindFloat || (ti.Kind == KindNumeric && ti.BaseGoType != "string")
 }
 
 func updateEmbedTypes(scope string, ti TypeInfo) []string {
@@ -831,7 +1085,7 @@ func updateEmbedTypes(scope string, ti TypeInfo) []string {
 	if ti.Nullable {
 		out = append(out, fmt.Sprintf("runtime.ClearOps[%s]", scope))
 	}
-	if ti.Kind == KindInt || ti.Kind == KindFloat || ti.Kind == KindNumeric {
+	if supportsAddOps(ti) {
 		out = append(out, fmt.Sprintf("runtime.AddOps[%s, %s]", scope, ti.BaseGoType))
 	}
 	if ti.Kind == KindJSONB {
@@ -840,7 +1094,7 @@ func updateEmbedTypes(scope string, ti TypeInfo) []string {
 	return out
 }
 
-func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
+func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec, opts *Options) {
 	var parts []struct {
 		field string
 		init  string
@@ -849,10 +1103,8 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 		colLit := strconv.Quote(fs.FilterCol.SQLIdent)
 		scope := fs.FilterScope
 		ti := fs.FilterCol.Type
-		isOrdered := false
 		switch ti.Kind {
 		case KindText:
-			isOrdered = true
 			if ti.BaseGoType == "string" {
 				parts = append(parts, struct{ field, init string }{
 					field: "TextOps",
@@ -865,7 +1117,6 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 				})
 			}
 		case KindInt, KindFloat, KindNumeric, KindTime:
-			isOrdered = true
 			parts = append(parts, struct{ field, init string }{
 				field: "OrderedOps",
 				init:  fmt.Sprintf("runtime.NewOrdered[%s, %s](%s)", scope, ti.BaseGoType, colLit),
@@ -886,14 +1137,20 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 				init:  fmt.Sprintf("runtime.NewJSON[%s, %s](%s)", scope, ti.BaseGoType, colLit),
 			})
 		case KindArray:
+			// Under database/sql, expand 1D array slices into ARRAY[$1, $2, ...]::elemType[]
+			// (or '{}'::elemType[] when empty) so both lib/pq and pgx/v5/stdlib work across
+			// all element types (including enums and custom Valuer/Scanner overrides) without
+			// requiring github.com/lib/pq.
 			init := fmt.Sprintf("runtime.NewArray[%s, %s](%s, %q)", scope, ti.ElemGoType, colLit, ti.ElemPGType)
-			if ti.NeedsPQArray {
-				init = fmt.Sprintf("runtime.NewArrayWrap[%s, %s](%s, %q, func(v []%s) any { return pq.Array(v) })", scope, ti.ElemGoType, colLit, ti.ElemPGType, ti.ElemGoType)
+			if !opts.isPGX() {
+				init = fmt.Sprintf("runtime.NewArrayElems[%s, %s](%s, %q)", scope, ti.ElemGoType, colLit, ti.ElemPGType)
 			}
 			parts = append(parts, struct{ field, init string }{
 				field: "ArrayOps",
 				init:  init,
 			})
+		case KindOpaque:
+			// No filter ops besides NullOps if nullable.
 		default:
 			if ti.IsArray {
 				init := fmt.Sprintf("runtime.NewArrayEq[%s, %s](%s)", scope, ti.BaseGoType, colLit)
@@ -917,16 +1174,17 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 				init:  fmt.Sprintf("runtime.NewNull[%s](%s)", scope, colLit),
 			})
 		}
-		if isOrdered {
-			if ti.Nullable {
+		if pageExpr, pageTI, ok := pageColSpec(fs); ok {
+			pageLit := strconv.Quote(pageExpr)
+			if pageTI.Nullable {
 				parts = append(parts, struct{ field, init string }{
 					field: "NullPageOps",
-					init:  fmt.Sprintf("runtime.NewNullPage[%s, %s](%s)", scope, ti.BaseGoType, colLit),
+					init:  fmt.Sprintf("runtime.NewNullPage[%s, %s](%s)", scope, pageTI.BaseGoType, pageLit),
 				})
 			} else {
 				parts = append(parts, struct{ field, init string }{
 					field: "PageOps",
-					init:  fmt.Sprintf("runtime.NewPage[%s, %s](%s)", scope, ti.BaseGoType, colLit),
+					init:  fmt.Sprintf("runtime.NewPage[%s, %s](%s)", scope, pageTI.BaseGoType, pageLit),
 				})
 			}
 		}
@@ -940,7 +1198,7 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 	if fs.SelectCol != nil {
 		parts = append(parts, struct{ field, init string }{
 			field: "SelectCol",
-			init:  fmt.Sprintf("runtime.NewSelect[%s, %s](%sCol%s)", fs.SelectScope, fs.SelectCol.Type.FieldGoType, lowerFirst(qName), fs.SelectCol.GoName),
+			init:  fmt.Sprintf("runtime.NewSelect[%s](%sCol%s)", fs.SelectScope, lowerFirst(qName), fs.SelectCol.GoName),
 		})
 	}
 	if fs.UpdateCol != nil {
@@ -961,7 +1219,7 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 				init:  fmt.Sprintf("runtime.NewClear[%s](%s)", scope, colLit),
 			})
 		}
-		if ti.Kind == KindInt || ti.Kind == KindFloat || ti.Kind == KindNumeric {
+		if supportsAddOps(ti) {
 			parts = append(parts, struct{ field, init string }{
 				field: "AddOps",
 				init:  fmt.Sprintf("runtime.NewAdd[%s, %s](%s)", scope, ti.BaseGoType, colLit),
@@ -975,6 +1233,9 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 		}
 	}
 
+	if len(parts) == 0 {
+		return
+	}
 	if len(parts) == 1 {
 		fmt.Fprintf(b, "\t%s = %s\n", target, parts[0].init)
 		return
@@ -984,39 +1245,59 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec) {
 	}
 }
 
+func staticParamArgExpr(sp StaticParam) string {
+	expr := "arg." + sp.GoName
+	if !sp.Type.NeedsPQArray {
+		return expr
+	}
+	if strings.HasPrefix(sp.Type.FieldGoType, "*") {
+		return fmt.Sprintf("func() any { if %s == nil { return nil }; return pq.Array(*%s) }()", expr, expr)
+	}
+	return "pq.Array(" + expr + ")"
+}
+
+func formatSQLPartsExpr(aq *AnalyzedQuery, parts []SQLPart) string {
+	exprParts := make([]string, 0, len(parts))
+	for _, pt := range parts {
+		if pt.ParamIndex < 0 {
+			exprParts = append(exprParts, strconv.Quote(pt.Text))
+		} else {
+			sp := aq.StaticParams[pt.ParamIndex]
+			exprParts = append(exprParts, fmt.Sprintf("da.AddOnce(&_lp%d, %s)", pt.ParamIndex, staticParamArgExpr(sp)))
+		}
+	}
+	if len(exprParts) == 0 {
+		return `""`
+	}
+	return strings.Join(exprParts, " + ")
+}
+
 func writeBuildSQLFunc(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, methodName, paramsType string) {
 	qName := aq.Query.GetName()
 	fnName := "build" + methodName + "SQL"
 
-	if aq.Directives.Select {
-		fmt.Fprintf(b, "func %s(arg %s, overrideSelect []%sColumn) (string, []any, []%sColumn, error) {\n", fnName, paramsType, qName, qName)
-	} else {
-		fmt.Fprintf(b, "func %s(arg %s) (string, []any, error) {\n", fnName, paramsType)
-	}
+	fmt.Fprintf(b, "func %s(arg %s) (string, []any, error) {\n", fnName, paramsType)
 
 	var eagerParams []StaticParam
-	for _, sp := range aq.StaticParams {
-		if !sp.LazyInFixedSet {
+	var lazyParamIndices []int
+	for idx, sp := range aq.StaticParams {
+		if sp.Lazy {
+			lazyParamIndices = append(lazyParamIndices, idx)
+		} else {
 			eagerParams = append(eagerParams, sp)
 		}
 	}
 	if len(eagerParams) > 0 {
 		b.WriteString("\tda := runtime.NewArgs(\n")
 		for _, sp := range eagerParams {
-			expr := "arg." + sp.GoName
-			if sp.Type.NeedsPQArray {
-				expr = "pq.Array(" + expr + ")"
-			}
-			fmt.Fprintf(b, "\t\t%s,\n", expr)
+			fmt.Fprintf(b, "\t\t%s,\n", staticParamArgExpr(sp))
 		}
 		b.WriteString("\t)\n")
 	} else {
 		b.WriteString("\tvar da runtime.Args\n")
 	}
-
-	if aq.Directives.Select {
-		fmt.Fprintf(b, "\tselCols := overrideSelect\n")
-		fmt.Fprintf(b, "\tif len(selCols) == 0 {\n\t\tselCols = arg.%s\n\t}\n", aq.SelectParamField)
+	for _, idx := range lazyParamIndices {
+		fmt.Fprintf(b, "\tvar _lp%d string\n", idx)
 	}
 
 	b.WriteString("\tvar sb strings.Builder\n")
@@ -1026,8 +1307,26 @@ func writeBuildSQLFunc(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, method
 			fmt.Fprintf(b, "\tsb.WriteString(%q)\n", seg.Text)
 
 		case SegSelect:
-			fmt.Fprintf(b, "\tselSQL, err := runtime.AssembleSelect(selCols, %sSelectExprs[:], %q, %q)\n", lowerFirst(qName), aq.DefaultSelectSQL, methodName)
-			b.WriteString("\tif err != nil {\n\t\treturn \"\", nil, nil, err\n\t}\n")
+			if !aq.SelectHasLazyParam {
+				fmt.Fprintf(b, "\tselSQL, err := runtime.AssembleSelect(arg.%s, %sSelectExprs[:], %q, %q)\n", aq.SelectParamField, lowerFirst(qName), aq.DefaultSelectSQL, methodName)
+			} else {
+				colConstPrefix := lowerFirst(qName) + "Col"
+				b.WriteString("\tselExprs := [...]runtime.SelectExpr{\n")
+				for _, sc := range aq.SelectCols {
+					if len(sc.SQLParts) == 0 {
+						fmt.Fprintf(b, "\t\t%s%s: {Expr: %q},\n", colConstPrefix, sc.GoName, sc.SQLExpr)
+					} else {
+						fmt.Fprintf(b, "\t\t%s%s: {Build: func(nextArg func(any) string) string { return %s }},\n", colConstPrefix, sc.GoName, formatSQLPartsExpr(aq, sc.SQLParts))
+					}
+				}
+				b.WriteString("\t}\n")
+				defaultBuild := fmt.Sprintf("func(func(any) string) string { return %q }", aq.DefaultSelectSQL)
+				if len(aq.DefaultSelectParts) > 0 {
+					defaultBuild = fmt.Sprintf("func(nextArg func(any) string) string { return %s }", formatSQLPartsExpr(aq, aq.DefaultSelectParts))
+				}
+				fmt.Fprintf(b, "\tselSQL, err := runtime.AssembleSelectExpr(arg.%s, selExprs[:], %s, da.Add, %q)\n", aq.SelectParamField, defaultBuild, methodName)
+			}
+			b.WriteString("\tif err != nil {\n\t\treturn \"\", nil, err\n\t}\n")
 			b.WriteString("\tsb.WriteString(selSQL)\n")
 
 		case SegSet:
@@ -1038,33 +1337,14 @@ func writeBuildSQLFunc(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, method
 					if len(fs.Parts) == 0 {
 						fmt.Fprintf(b, "\t\t{Col: %q, Expr: %q},\n", fs.Col, fs.Expr)
 					} else {
-						var exprParts []string
-						for _, pt := range fs.Parts {
-							if pt.ParamIndex < 0 {
-								exprParts = append(exprParts, strconv.Quote(pt.Text))
-							} else {
-								sp := aq.StaticParams[pt.ParamIndex]
-								argExpr := "arg." + sp.GoName
-								if sp.Type.NeedsPQArray {
-									argExpr = "pq.Array(" + argExpr + ")"
-								}
-								exprParts = append(exprParts, "nextArg("+argExpr+")")
-							}
-						}
-						fmt.Fprintf(b, "\t\t{Col: %q, Build: func(nextArg func(any) string) string { return %s }},\n", fs.Col, strings.Join(exprParts, " + "))
+						fmt.Fprintf(b, "\t\t{Col: %q, Build: func(nextArg func(any) string) string { return %s }},\n", fs.Col, formatSQLPartsExpr(aq, fs.Parts))
 					}
 				}
 				b.WriteString("\t}\n")
 				fixedArg = "fixedSets"
 			}
 			fmt.Fprintf(b, "\tsetClause, err := runtime.AssembleSet(%s, arg.%s, da.Add)\n", fixedArg, aq.SetParamField)
-			b.WriteString("\tif err != nil {\n")
-			if aq.Directives.Select {
-				b.WriteString("\t\treturn \"\", nil, nil, err\n")
-			} else {
-				b.WriteString("\t\treturn \"\", nil, err\n")
-			}
-			b.WriteString("\t}\n")
+			b.WriteString("\tif err != nil {\n\t\treturn \"\", nil, err\n\t}\n")
 			b.WriteString("\tsb.WriteString(setClause)\n")
 
 		case SegFilter:
@@ -1072,15 +1352,15 @@ func writeBuildSQLFunc(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, method
 			fmt.Fprintf(b, "\tsb.WriteString(runtime.BuildWhere(arg.%s, da.Add))\n", slot.GoFieldName)
 
 		case SegOrder:
-			fmt.Fprintf(b, "\tsb.WriteString(runtime.AssembleOrder(arg.%s, %q))\n", aq.OrderByParamField, aq.FallbackOrderSQL)
+			if len(aq.FallbackOrderParts) > 0 {
+				fmt.Fprintf(b, "\tsb.WriteString(runtime.AssembleOrderBuild(arg.%s, func(nextArg func(any) string) string { return %s }, da.Add))\n", aq.OrderByParamField, formatSQLPartsExpr(aq, aq.FallbackOrderParts))
+			} else {
+				fmt.Fprintf(b, "\tsb.WriteString(runtime.AssembleOrder(arg.%s, %q))\n", aq.OrderByParamField, aq.FallbackOrderSQL)
+			}
 		}
 	}
 
-	if aq.Directives.Select {
-		b.WriteString("\treturn sb.String(), da.Values(), selCols, nil\n")
-	} else {
-		b.WriteString("\treturn sb.String(), da.Values(), nil\n")
-	}
+	b.WriteString("\treturn sb.String(), da.Values(), nil\n")
 	b.WriteString("}\n\n")
 }
 
@@ -1137,15 +1417,11 @@ func writeMainMethod(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, methodNa
 	case ":one":
 		fmt.Fprintf(b, "func (q *Queries) %s(ctx context.Context, %s%s) (%s, error) {\n", methodName, dbParam, argDecl, retElem)
 		argPass := writeUnpackParamsArg(b, opts, paramsType)
-		if aq.Directives.Select {
-			fmt.Fprintf(b, "\tqueryStr, queryArgs, selCols, err := %s(%s, nil)\n", fnBuild, argPass)
-		} else {
-			fmt.Fprintf(b, "\tqueryStr, queryArgs, err := %s(%s)\n", fnBuild, argPass)
-		}
+		fmt.Fprintf(b, "\tqueryStr, queryArgs, err := %s(%s)\n", fnBuild, argPass)
 		fmt.Fprintf(b, "\tif err != nil {\n\t\tvar zero %s\n\t\treturn zero, %s\n\t}\n", retElem, errRet)
 		fmt.Fprintf(b, "\trow := %s.%s(ctx, queryStr, queryArgs...)\n", dbRecv, queryRowMethod)
 		fmt.Fprintf(b, "\tvar i %s\n", aq.ReturnType)
-		writeScanRow(b, aq, "row", "i", qName, true)
+		writeScanRow(b, aq, "row", "i", argPass, qName, true)
 		fmt.Fprintf(b, "\tif err != nil {\n\t\tvar zero %s\n\t\treturn zero, %s\n\t}\n", retElem, errRet)
 		if aq.ReturnKind == ReturnStruct && aq.ReturnIsPointer {
 			b.WriteString("\treturn &i, nil\n")
@@ -1157,11 +1433,7 @@ func writeMainMethod(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, methodNa
 	case ":many":
 		fmt.Fprintf(b, "func (q *Queries) %s(ctx context.Context, %s%s) ([]%s, error) {\n", methodName, dbParam, argDecl, retElem)
 		argPass := writeUnpackParamsArg(b, opts, paramsType)
-		if aq.Directives.Select {
-			fmt.Fprintf(b, "\tqueryStr, queryArgs, selCols, err := %s(%s, nil)\n", fnBuild, argPass)
-		} else {
-			fmt.Fprintf(b, "\tqueryStr, queryArgs, err := %s(%s)\n", fnBuild, argPass)
-		}
+		fmt.Fprintf(b, "\tqueryStr, queryArgs, err := %s(%s)\n", fnBuild, argPass)
 		fmt.Fprintf(b, "\tif err != nil {\n\t\treturn nil, %s\n\t}\n", errRet)
 		fmt.Fprintf(b, "\trows, err := %s.%s(ctx, queryStr, queryArgs...)\n", dbRecv, queryMethod)
 		fmt.Fprintf(b, "\tif err != nil {\n\t\treturn nil, %s\n\t}\n", errRet)
@@ -1173,7 +1445,7 @@ func writeMainMethod(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, methodNa
 		}
 		b.WriteString("\tfor rows.Next() {\n")
 		fmt.Fprintf(b, "\t\tvar i %s\n", aq.ReturnType)
-		writeScanRow(b, aq, "rows", "i", qName, false)
+		writeScanRow(b, aq, "rows", "i", argPass, qName, false)
 		fmt.Fprintf(b, "\t\tif err != nil {\n\t\t\treturn nil, %s\n\t\t}\n", errRet)
 		if aq.ReturnKind == ReturnStruct && aq.ReturnIsPointer {
 			b.WriteString("\t\titems = append(items, &i)\n")
@@ -1244,17 +1516,24 @@ type nullableScanSpec struct {
 
 func hasValidFieldNullType(ti TypeInfo) bool {
 	ft := ti.FieldGoType
-	if strings.HasPrefix(ft, "sql.Null") || ft == "uuid.NullUUID" || ft == "pqtype.NullRawMessage" {
+	if strings.HasPrefix(ft, "sql.Null") || ft == "uuid.NullUUID" || ft == "pqtype.NullRawMessage" ||
+		ft == "pqtype.Inet" || ft == "pqtype.CIDR" || ft == "pqtype.Macaddr" {
 		return true
 	}
 	if ti.Kind == KindEnum && ti.Nullable && !strings.HasPrefix(ft, "*") {
+		return true
+	}
+	if strings.HasPrefix(ft, "pgtype.Range[") {
 		return true
 	}
 	switch ft {
 	case "pgtype.Text", "pgtype.Int2", "pgtype.Int4", "pgtype.Int8",
 		"pgtype.Float4", "pgtype.Float8", "pgtype.Bool", "pgtype.Numeric",
 		"pgtype.Date", "pgtype.Time", "pgtype.Timestamp", "pgtype.Timestamptz",
-		"pgtype.UUID", "pgtype.Interval":
+		"pgtype.UUID", "pgtype.Interval", "pgtype.Bits", "pgtype.Uint32",
+		"pgtype.Uint64", "pgtype.TID", "pgtype.Box", "pgtype.Circle",
+		"pgtype.Line", "pgtype.Lseg", "pgtype.Path", "pgtype.Point",
+		"pgtype.Polygon":
 		return true
 	}
 	return false
@@ -1305,7 +1584,7 @@ func makeNullableScanSpec(varName, embVar, fieldName string, ti TypeInfo) nullab
 			nonNull:    varName + " != nil",
 			assignStmt: fmt.Sprintf("%s.%s = %s", embVar, fieldName, varName),
 		}
-	case ft == "[]byte" || ti.IsArray:
+	case ft == "[]byte" || (ti.IsArray && strings.HasPrefix(ft, "[]")) || strings.HasPrefix(ft, "pgtype.Multirange[") || ft == "pgtype.Hstore" || ft == "net.HardwareAddr":
 		return nullableScanSpec{
 			varName:    varName,
 			varType:    ft,
@@ -1324,7 +1603,7 @@ func makeNullableScanSpec(varName, embVar, fieldName string, ti TypeInfo) nullab
 	}
 }
 
-func writeScanRow(b *bytes.Buffer, aq *AnalyzedQuery, scannerVar, itemVar, qName string, isOne bool) {
+func writeScanRow(b *bytes.Buffer, aq *AnalyzedQuery, scannerVar, itemVar, argVar, qName string, isOne bool) {
 	indent := "\t"
 	if !isOne {
 		indent = "\t\t"
@@ -1350,16 +1629,54 @@ func writeScanRow(b *bytes.Buffer, aq *AnalyzedQuery, scannerVar, itemVar, qName
 		groupSpecs[eg.Index] = specs
 	}
 
-	// Declare local nullable scan variables for any OUTER JOIN embedded models.
+	// For non-nullable-embed columns typed *[]T under database/sql (pq.Array), pq.Array
+	// cannot scan directly into **[]T; scan into a local []T and assign its address if non-nil.
+	type ptrPQSpec struct {
+		varName   string
+		sliceType string
+		target    string
+	}
+	ptrPQSpecs := map[int]ptrPQSpec{}
+	var ptrPQOrder []int
+	for _, sc := range aq.SelectCols {
+		if _, isNullEmb := nullableSpecs[sc.Index]; isNullEmb {
+			continue
+		}
+		ti := sc.Type
+		if sc.EmbedGroup != nil {
+			ti = sc.ModelFieldType
+		}
+		if ti.NeedsPQArray && strings.HasPrefix(ti.FieldGoType, "*") {
+			target := itemVar
+			if sc.FieldPath != "" {
+				target = itemVar + "." + sc.FieldPath
+			}
+			ptrPQSpecs[sc.Index] = ptrPQSpec{
+				varName:   fmt.Sprintf("_arr%d", sc.Index),
+				sliceType: strings.TrimPrefix(ti.FieldGoType, "*"),
+				target:    target,
+			}
+			ptrPQOrder = append(ptrPQOrder, sc.Index)
+		}
+	}
+
+	// Declare local nullable scan variables for any OUTER JOIN embedded models and *[]T pq.Array columns.
 	for _, eg := range nullableGroups {
 		for _, spec := range groupSpecs[eg.Index] {
 			fmt.Fprintf(b, "%svar %s %s\n", indent, spec.varName, spec.varType)
 		}
 	}
+	for _, colIdx := range ptrPQOrder {
+		ps := ptrPQSpecs[colIdx]
+		fmt.Fprintf(b, "%svar %s %s\n", indent, ps.varName, ps.sliceType)
+	}
 
 	destFor := func(sc SelectColumn) string {
 		if spec, ok := nullableSpecs[sc.Index]; ok {
 			return spec.scanDest
+		}
+		if ps, ok := ptrPQSpecs[sc.Index]; ok {
+			return "pq.Array(&" + ps.varName + ")"
 		}
 		return scanDestExpr(itemVar, sc)
 	}
@@ -1371,15 +1688,16 @@ func writeScanRow(b *bytes.Buffer, aq *AnalyzedQuery, scannerVar, itemVar, qName
 		}
 		fmt.Fprintf(b, "%serr = %s.Scan(%s)\n", indent, scannerVar, strings.Join(dests, ", "))
 	} else {
-		fmt.Fprintf(b, "%sif len(selCols) == 0 {\n", indent)
+		selExpr := argVar + "." + aq.SelectParamField
+		fmt.Fprintf(b, "%sif len(%s) == 0 {\n", indent, selExpr)
 		dests := make([]string, len(aq.SelectCols))
 		for i, sc := range aq.SelectCols {
 			dests[i] = destFor(sc)
 		}
 		fmt.Fprintf(b, "%s\terr = %s.Scan(%s)\n", indent, scannerVar, strings.Join(dests, ", "))
 		fmt.Fprintf(b, "%s} else {\n", indent)
-		fmt.Fprintf(b, "%s\tdest := make([]any, len(selCols))\n", indent)
-		fmt.Fprintf(b, "%s\tfor idx, col := range selCols {\n", indent)
+		fmt.Fprintf(b, "%s\tdest := make([]any, len(%s))\n", indent, selExpr)
+		fmt.Fprintf(b, "%s\tfor idx, col := range %s {\n", indent, selExpr)
 		fmt.Fprintf(b, "%s\t\tswitch runtime.ColID(col) {\n", indent)
 		colConstPrefix := lowerFirst(qName) + "Col"
 		for _, sc := range aq.SelectCols {
@@ -1388,6 +1706,14 @@ func writeScanRow(b *bytes.Buffer, aq *AnalyzedQuery, scannerVar, itemVar, qName
 		fmt.Fprintf(b, "%s\t\t}\n", indent)
 		fmt.Fprintf(b, "%s\t}\n", indent)
 		fmt.Fprintf(b, "%s\terr = %s.Scan(dest...)\n", indent, scannerVar)
+		fmt.Fprintf(b, "%s}\n", indent)
+	}
+
+	// Assign any local *[]T pq.Array scan variables back into the result target.
+	for _, colIdx := range ptrPQOrder {
+		ps := ptrPQSpecs[colIdx]
+		fmt.Fprintf(b, "%sif err == nil && %s != nil {\n", indent, ps.varName)
+		fmt.Fprintf(b, "%s\t%s = &%s\n", indent, ps.target, ps.varName)
 		fmt.Fprintf(b, "%s}\n", indent)
 	}
 
@@ -1424,107 +1750,6 @@ func scanDestExpr(itemVar string, sc SelectColumn) string {
 		return "pq.Array(" + target + ")"
 	}
 	return target
-}
-
-func writeSingleColHelper(b *bytes.Buffer, aq *AnalyzedQuery, opts *Options, methodName, paramsType string) {
-	qName := aq.Query.GetName()
-	cmd := aq.Query.GetCmd()
-	if cmd != ":one" && cmd != ":many" {
-		return
-	}
-
-	fnName := qName + "Col"
-	fnBuild := "build" + methodName + "SQL"
-	colType := qName + "Column"
-
-	dbParam := ""
-	dbRecv := "q.db"
-	if opts.EmitMethodsWithDBArgument {
-		dbParam = "db DBTX, "
-		dbRecv = "db"
-	}
-
-	argDecl := fmt.Sprintf("arg %s", paramsType)
-	if opts.EmitParamsStructPointers {
-		argDecl = fmt.Sprintf("arg *%s", paramsType)
-	}
-
-	queryMethod := "QueryContext"
-	queryRowMethod := "QueryRowContext"
-	if opts.isPGX() {
-		queryMethod = "Query"
-		queryRowMethod = "QueryRow"
-	}
-
-	colIface := fmt.Sprintf("interface{ %s; sqlcx.TypedSelect[T] }", colType)
-	colConstPrefix := lowerFirst(qName) + "Col"
-	hasPQArrayCol := false
-	for _, sc := range aq.SelectCols {
-		if sc.Type.NeedsPQArray {
-			hasPQArrayCol = true
-			break
-		}
-	}
-
-	scanSingle := func(indent, scannerVar string) {
-		if !hasPQArrayCol {
-			fmt.Fprintf(b, "%serr = %s.Scan(&v)\n", indent, scannerVar)
-			return
-		}
-		fmt.Fprintf(b, "%svar scanDest any = &v\n", indent)
-		fmt.Fprintf(b, "%sswitch runtime.ColID(col) {\n", indent)
-		var arrCases []string
-		for _, sc := range aq.SelectCols {
-			if sc.Type.NeedsPQArray {
-				arrCases = append(arrCases, fmt.Sprintf("%s%s", colConstPrefix, sc.GoName))
-			}
-		}
-		fmt.Fprintf(b, "%scase %s:\n%s\tscanDest = pq.Array(&v)\n", indent, strings.Join(arrCases, ", "), indent)
-		fmt.Fprintf(b, "%s}\n", indent)
-		fmt.Fprintf(b, "%serr = %s.Scan(scanDest)\n", indent, scannerVar)
-	}
-
-	errRet := wrapErrExpr(opts, fnName, "err")
-
-	if cmd == ":one" {
-		fmt.Fprintf(b, "// %s selects a single typed column from %s and returns its value directly.\n", fnName, qName)
-		fmt.Fprintf(b, "func %s[T any](ctx context.Context, q *Queries, %s%s, col %s) (T, error) {\n", fnName, dbParam, argDecl, colIface)
-		b.WriteString("\tvar zero T\n")
-		argPass := writeUnpackParamsArg(b, opts, paramsType)
-		fmt.Fprintf(b, "\tqueryStr, queryArgs, _, err := %s(%s, []%s{col})\n", fnBuild, argPass, colType)
-		fmt.Fprintf(b, "\tif err != nil {\n\t\treturn zero, %s\n\t}\n", errRet)
-		fmt.Fprintf(b, "\trow := %s.%s(ctx, queryStr, queryArgs...)\n", dbRecv, queryRowMethod)
-		b.WriteString("\tvar v T\n")
-		scanSingle("\t", "row")
-		fmt.Fprintf(b, "\tif err != nil {\n\t\treturn zero, %s\n\t}\n", errRet)
-		b.WriteString("\treturn v, nil\n}\n\n")
-		return
-	}
-
-	fmt.Fprintf(b, "// %s selects a single typed column from %s and returns all values directly.\n", fnName, qName)
-	fmt.Fprintf(b, "func %s[T any](ctx context.Context, q *Queries, %s%s, col %s) ([]T, error) {\n", fnName, dbParam, argDecl, colIface)
-	argPass := writeUnpackParamsArg(b, opts, paramsType)
-	fmt.Fprintf(b, "\tqueryStr, queryArgs, _, err := %s(%s, []%s{col})\n", fnBuild, argPass, colType)
-	fmt.Fprintf(b, "\tif err != nil {\n\t\treturn nil, %s\n\t}\n", errRet)
-	fmt.Fprintf(b, "\trows, err := %s.%s(ctx, queryStr, queryArgs...)\n", dbRecv, queryMethod)
-	fmt.Fprintf(b, "\tif err != nil {\n\t\treturn nil, %s\n\t}\n", errRet)
-	b.WriteString("\tdefer rows.Close()\n")
-	if opts.EmitEmptySlices {
-		b.WriteString("\titems := []T{}\n")
-	} else {
-		b.WriteString("\tvar items []T\n")
-	}
-	b.WriteString("\tfor rows.Next() {\n")
-	b.WriteString("\t\tvar v T\n")
-	scanSingle("\t\t", "rows")
-	fmt.Fprintf(b, "\t\tif err != nil {\n\t\t\treturn nil, %s\n\t\t}\n", errRet)
-	b.WriteString("\t\titems = append(items, v)\n")
-	b.WriteString("\t}\n")
-	if !opts.isPGX() {
-		fmt.Fprintf(b, "\tif err := rows.Close(); err != nil {\n\t\treturn nil, %s\n\t}\n", errRet)
-	}
-	fmt.Fprintf(b, "\tif err := rows.Err(); err != nil {\n\t\treturn nil, %s\n\t}\n", errRet)
-	b.WriteString("\treturn items, nil\n}\n\n")
 }
 
 func lowerFirst(s string) string {

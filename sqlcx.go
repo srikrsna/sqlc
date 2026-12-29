@@ -22,8 +22,6 @@ type (
 	Set[Scope any] = runtime.Set[Scope]
 	// Column is a query-scoped selectable column implemented by every selectable field handle.
 	Column[Scope any] = runtime.Column[Scope]
-	// TypedSelect associates a selectable column handle with its Go scan result type T.
-	TypedSelect[T any] = runtime.TypedSelect[T]
 	// PageToken represents a single column and cursor value in keyset pagination.
 	PageToken[Scope any] = runtime.PageToken[Scope]
 )

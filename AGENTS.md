@@ -36,7 +36,7 @@ sqlc generate (protobuf GenerateRequest on stdin)
 
 ## Key Directories
 
-- `sqlcx.go` / `sqlcx_test.go` — Zero-dependency user-facing root package (`package sqlcx`, imported as `github.com/srikrsna/sqlc`) exporting only application-facing types (`ErrEmptyUpdate`, `Filter[S]`, `Order[S]`, `OrderDir`, `Set[S]`, `Column[S]`, `TypedSelect[T]`, `PageToken[S]`) and top-level combinators (`And`/`Or`/`Not`/`True`/`False`/`Paginate`).
+- `sqlcx.go` / `sqlcx_test.go` — Zero-dependency user-facing root package (`package sqlcx`, imported as `github.com/srikrsna/sqlc`) exporting only application-facing types (`ErrEmptyUpdate`, `Filter[S]`, `Order[S]`, `OrderDir`, `Set[S]`, `Column[S]`, `PageToken[S]`) and top-level combinators (`And`/`Or`/`Not`/`True`/`False`/`Paginate`).
 - `runtime/` — Generated-code-only subpackage (`package runtime`, imported as `github.com/srikrsna/sqlc/runtime`) owning `Combinators[S]`, operator handle structs (`*Ops`, `PageOps`, `NullPageOps`, `SelectCol`), `New*` constructors, `Args`, `FixedSet`, `ColID`, `BuildWhere`, and `AssembleSelect`/`Set`/`Order`.
 - `cmd/sqlc-gen-dyn/` — Thin plugin binary entrypoint (`main.go`) invoking `plugin-sdk-go/codegen.Run(dyn.Generate)`.
 - `dyn/` — Core codegen library package implementing directive parsing, option loading, catalog/type resolution, PostgreSQL AST analysis, Go code generation, and all tests (`package dyn_test`).
@@ -110,9 +110,11 @@ sql:
 - `dyn/analyzer.go` — `AnalyzedQuery` IR, `AnalyzeQuery`, `astWalker`, clause span extraction, SQL segmentation, and static parameter renumbering.
 - `sqlcx.go` — User-facing API facade (`package sqlcx`) aliasing core query-scoped types and combinators from `runtime/`.
 - `runtime/runtime.go` — Stdlib-only runtime library (`package runtime`) imported by generated `*_dyn.sql.go` files (`Combinators`, operator handles, `New*` constructors, `Args`, `BuildWhere`, `AssembleSelect`/`Set`/`Order`).
-- `dyn/codegen.go` — `Generate` and per-file `*_dyn.sql.go` emitter (phantom scope tags, type aliases, custom `<QueryName>Row` structs, typed field namespaces, builders, row scanners, generic `*Col[T]` helpers).
-- `dyn/dyn_test.go` — Unit tests for directives/options/types/errors plus `TestEndToEndSqlcGenerate` (full `sqlc generate` + `go test` for `database/sql` and `pgx/v5`).
-- `dyn/codegen_test.go` — In-process `TestInProcessGenerateComprehensive` covering complex SQL constructs across 4 option/driver matrices.
+- `dyn/codegen.go` — `Generate` and per-file `*_dyn.sql.go` emitter (phantom scope tags, type aliases, custom `<QueryName>Row` structs, typed field namespaces, builders, and row scanners).
+- `dyn/dyn_test.go` — Unit tests for directives, options, types, analyzer error cases, and static-query skipping.
+- `dyn/codegen_test.go` — In-process `TestInProcessGenerateComprehensive` covering complex SQL constructs across option/driver matrices.
+- `internal/e2e/` — Real PostgreSQL 16 (`testcontainers-go`) end-to-end test module covering `sqlc generate` + runtime execution across `database/sql` (`lib/pq` + `pqtype`), `pgx/v5`, `pgx/v5` all flags, and `sqlc.embed` JOINs.
+- `internal/examples/basic/` — Self-contained DX example module using `go tool` (`sqlc`, `sqlc-gen-dyn`) and real PostgreSQL 16 (`testcontainers-go` + `pgx/v5/stdlib`).
 
 ## Runtime & Tooling Preferences
 
@@ -125,16 +127,14 @@ sql:
 
 - **Framework**: Go standard library `testing` only in external test package `package dyn_test` (no third-party assertion/mock libraries, no golden files or `-update` flags, no build tags, no live PostgreSQL server needed).
 - **Two test tiers**:
-  1. **In-process unit & codegen tests** (`dyn/dyn_test.go`, `dyn/codegen_test.go`): construct `*plugin.GenerateRequest` fixtures in memory and assert generated Go output, option matrices (`stdlib_default`, `stdlib_all_flags`, `pgx_v5_pointers`), and analyzer error handling.
-  2. **End-to-end plugin test** (`TestEndToEndSqlcGenerate` in `dyn/dyn_test.go`): compiles `./cmd/sqlc-gen-dyn` into `t.TempDir()`, invokes the `sqlc` binary (`PATH` or `~/go/bin/sqlc`; skips if missing), generates a temp Go module for both `database/sql` and `pgx/v5`, runs `go mod tidy`, and executes `go test -v ./...` on the generated package to verify compilation, type inference, SQL assembly, and parameter numbering.
+  1. **In-process unit & codegen tests** (`dyn/`, `runtime/`, root `sqlcx_test.go`): construct `*plugin.GenerateRequest` fixtures in memory and assert generated Go output, option matrices (`stdlib_default`, `stdlib_all_flags`, `pgx_v5_pointers`), and analyzer error handling. No Docker or external `sqlc` binary needed.
+  2. **Real PostgreSQL end-to-end tests** (`internal/e2e/`, `internal/examples/basic/`): separate workspace modules in `go.work` (keeping root `go.mod` free of Docker/testcontainers dependencies) that boot a `postgres:16-alpine` container via `testcontainers-go`, run `sqlc generate` + `sqlc-gen-dyn`, and execute every generated query against real PostgreSQL across `database/sql` (`lib/pq` and `pgx/v5/stdlib`) and `pgx/v5`.
 - **Targeted test commands**:
   ```bash
-  # Fast unit + in-process codegen tests (no external sqlc binary or network needed)
-  go test -v ./dyn -run 'Test(ParseDirectives|ParseOptions|TypeResolutionAndModelMatching|AnalyzerErrorCases|GenerateSkipsStaticQueries|JSONRoundTripOptions|InProcessGenerateComprehensive)'
+  # Fast unit + in-process codegen tests (no Docker needed)
+  go test -race ./...
 
-  # End-to-end sqlc integration test (both drivers or single driver)
-  go test -v ./dyn -run TestEndToEndSqlcGenerate
-  go test -v ./dyn -run TestEndToEndSqlcGenerate/pgx_v5
+  # Real PostgreSQL end-to-end suites (requires Docker / OrbStack)
+  go test -v ./internal/examples/basic/... ./internal/e2e/...
   ```
-- **E2E cache caveat**: `TestEndToEndSqlcGenerate` runs `go mod tidy` in a temp module pinned to `github.com/jackc/pgx/v5`, `github.com/lib/pq`, and `github.com/sqlc-dev/pqtype`; if not cached locally, it requires `GOPROXY`/network access.
 - **Coverage expectation**: Maintain high unit + E2E coverage across `dyn/` (`go test -cover ./...`) and verify both `database/sql` and `pgx/v5` codegen paths whenever modifying `dyn/types.go`, `dyn/analyzer.go`, or `dyn/codegen.go`.

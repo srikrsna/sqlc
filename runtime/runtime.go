@@ -56,6 +56,15 @@ func (a *Args) Add(v any) string {
 	return "$" + strconv.Itoa(len(a.values))
 }
 
+// AddOnce appends v only on the first call for a given slot, memoizing the
+// resulting placeholder so shared lazy parameters reuse the same $N reference.
+func (a *Args) AddOnce(slot *string, v any) string {
+	if *slot == "" {
+		*slot = a.Add(v)
+	}
+	return *slot
+}
+
 // Values returns the collected argument slice.
 func (a *Args) Values() []any {
 	return a.values
@@ -68,6 +77,13 @@ func BuildWhere[S any](f Filter[S], nextArg func(any) string) string {
 		return "FALSE"
 	}
 	return "(" + f.build(nextArg) + ")"
+}
+
+// SelectExpr describes a dynamic SELECT/RETURNING column expression that may
+// lazily bind static parameters via Build when selected.
+type SelectExpr struct {
+	Expr  string
+	Build func(nextArg func(any) string) string
 }
 
 // AssembleSelect renders a dynamic SELECT/RETURNING column list from query-scoped
@@ -86,6 +102,30 @@ func AssembleSelect[S any](cols []Column[S], exprs []string, defaultSQL, methodN
 			return "", fmt.Errorf("%s: invalid column %d", methodName, idx)
 		}
 		sb.WriteString(exprs[idx])
+	}
+	return sb.String(), nil
+}
+
+// AssembleSelectExpr renders a dynamic SELECT/RETURNING column list whose
+// expressions may lazily bind static parameters via nextArg.
+func AssembleSelectExpr[S any](cols []Column[S], exprs []SelectExpr, defaultBuild func(func(any) string) string, nextArg func(any) string, methodName string) (string, error) {
+	if len(cols) == 0 {
+		return defaultBuild(nextArg), nil
+	}
+	var sb strings.Builder
+	for i, col := range cols {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		idx := int(ColID(col))
+		if idx <= 0 || idx >= len(exprs) || (exprs[idx].Expr == "" && exprs[idx].Build == nil) {
+			return "", fmt.Errorf("%s: invalid column %d", methodName, idx)
+		}
+		if exprs[idx].Build != nil {
+			sb.WriteString(exprs[idx].Build(nextArg))
+		} else {
+			sb.WriteString(exprs[idx].Expr)
+		}
 	}
 	return sb.String(), nil
 }
@@ -139,6 +179,24 @@ func AssembleOrder[S any](orders []Order[S], fallbackSQL string) string {
 	}
 	if len(parts) == 0 {
 		return fallbackSQL
+	}
+	return " ORDER BY " + strings.Join(parts, ", ") + " "
+}
+
+// AssembleOrderBuild renders dynamic ORDER BY terms or calls fallbackBuild(nextArg)
+// when none are active, so static parameters in the fallback ORDER BY are bound lazily.
+func AssembleOrderBuild[S any](orders []Order[S], fallbackBuild func(func(any) string) string, nextArg func(any) string) string {
+	if len(orders) == 0 {
+		return fallbackBuild(nextArg)
+	}
+	parts := make([]string, 0, len(orders))
+	for _, o := range orders {
+		if o.expr != "" {
+			parts = append(parts, o.expr)
+		}
+	}
+	if len(parts) == 0 {
+		return fallbackBuild(nextArg)
 	}
 	return " ORDER BY " + strings.Join(parts, ", ") + " "
 }
@@ -408,7 +466,7 @@ func Paginate[S any](tokens ...PageToken[S]) Filter[S] {
 	asc, desc, allTuple := 0, 0, true
 	for _, t := range tokens {
 		if !t.valid {
-			return Filter[S]{}
+			return False[S]()
 		}
 		if !t.tuple {
 			allTuple = false
@@ -481,12 +539,6 @@ type Column[Scope any] interface {
 	dynCol() (Scope, uint16)
 }
 
-// TypedSelect associates a selectable column handle with its Go scan result type T
-// for type-inferred single-column helpers (<QueryName>Col).
-type TypedSelect[T any] interface {
-	dynSelectType() *T
-}
-
 // ColID extracts the 1-indexed column ID from a Column handle (0 if nil).
 func ColID[S any](c Column[S]) uint16 {
 	if c == nil {
@@ -496,22 +548,20 @@ func ColID[S any](c Column[S]) uint16 {
 	return id
 }
 
-// SelectCol identifies a selectable column and its Go result type.
-type SelectCol[Scope any, T any] struct {
+// SelectCol identifies a selectable column.
+type SelectCol[Scope any] struct {
 	id uint16
 }
 
 // NewSelect constructs a SelectCol handle.
-func NewSelect[Scope any, T any](id uint16) SelectCol[Scope, T] {
-	return SelectCol[Scope, T]{id: id}
+func NewSelect[Scope any](id uint16) SelectCol[Scope] {
+	return SelectCol[Scope]{id: id}
 }
 
-func (h SelectCol[Scope, T]) dynCol() (Scope, uint16) {
+func (h SelectCol[Scope]) dynCol() (Scope, uint16) {
 	var zero Scope
 	return zero, h.id
 }
-
-func (h SelectCol[Scope, T]) dynSelectType() *T { return nil }
 
 // --- Ordering handle ---
 
@@ -810,13 +860,21 @@ func (h ArrayEqOps[S, T]) Neq(v T) Filter[S] {
 
 // ArrayOps provides PostgreSQL 1D array predicates (=, <>, @>, &&, cardinality).
 type ArrayOps[S any, E any] struct {
-	col      string
-	elemType string
-	wrapArr  func([]E) any
+	col         string
+	elemType    string
+	wrapArr     func([]E) any
+	expandElems bool
 }
 
 func NewArray[S any, E any](col, elemType string) ArrayOps[S, E] {
 	return ArrayOps[S, E]{col: col, elemType: elemType}
+}
+
+// NewArrayElems constructs an ArrayOps handle that expands slices into
+// ARRAY[$1, $2, ...]::elemType[] (or '{}'::elemType[] when empty) so database/sql
+// drivers (both lib/pq and pgx/v5/stdlib) work without requiring pq.Array.
+func NewArrayElems[S any, E any](col, elemType string) ArrayOps[S, E] {
+	return ArrayOps[S, E]{col: col, elemType: elemType, expandElems: true}
 }
 
 func NewArrayWrap[S any, E any](col, elemType string, wrapArr func([]E) any) ArrayOps[S, E] {
@@ -830,11 +888,35 @@ func (h ArrayOps[S, E]) wrap(vs []E) any {
 	return vs
 }
 
+func (h ArrayOps[S, E]) arrayExpr(cp []E, nextArg func(any) string, alwaysCast bool) string {
+	if h.expandElems {
+		if len(cp) == 0 {
+			return "'{}'::" + h.elemType + "[]"
+		}
+		var sb strings.Builder
+		sb.WriteString("ARRAY[")
+		for i, elem := range cp {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(nextArg(elem))
+		}
+		sb.WriteString("]::")
+		sb.WriteString(h.elemType)
+		sb.WriteString("[]")
+		return sb.String()
+	}
+	if alwaysCast {
+		return nextArg(h.wrap(cp)) + "::" + h.elemType + "[]"
+	}
+	return nextArg(h.wrap(cp))
+}
+
 func (h ArrayOps[S, E]) Eq(vs []E) Filter[S] {
 	cp := copySlice(vs)
 	return Filter[S]{
 		valid: true,
-		build: func(nextArg func(any) string) string { return h.col + " = " + nextArg(h.wrap(cp)) },
+		build: func(nextArg func(any) string) string { return h.col + " = " + h.arrayExpr(cp, nextArg, false) },
 	}
 }
 
@@ -842,7 +924,7 @@ func (h ArrayOps[S, E]) Neq(vs []E) Filter[S] {
 	cp := copySlice(vs)
 	return Filter[S]{
 		valid: true,
-		build: func(nextArg func(any) string) string { return h.col + " <> " + nextArg(h.wrap(cp)) },
+		build: func(nextArg func(any) string) string { return h.col + " <> " + h.arrayExpr(cp, nextArg, false) },
 	}
 }
 
@@ -861,7 +943,7 @@ func (h ArrayOps[S, E]) ContainsAll(elems ...E) Filter[S] {
 	return Filter[S]{
 		valid: true,
 		build: func(nextArg func(any) string) string {
-			return h.col + " @> " + nextArg(h.wrap(cp)) + "::" + h.elemType + "[]"
+			return h.col + " @> " + h.arrayExpr(cp, nextArg, true)
 		},
 	}
 }
@@ -872,7 +954,7 @@ func (h ArrayOps[S, E]) Overlap(elems ...E) Filter[S] {
 	return Filter[S]{
 		valid: true,
 		build: func(nextArg func(any) string) string {
-			return h.col + " && " + nextArg(h.wrap(cp)) + "::" + h.elemType + "[]"
+			return h.col + " && " + h.arrayExpr(cp, nextArg, true)
 		},
 	}
 }
@@ -1088,7 +1170,7 @@ func (h ClearOps[S]) Clear() Set[S] {
 	}
 }
 
-// AddOps provides an Add(delta) (SET col = col + $N) builder for numeric columns.
+// AddOps provides an Add(delta) (SET col = COALESCE(col, 0) + $N) builder for numeric columns.
 type AddOps[S any, T any] struct {
 	col string
 }
@@ -1101,7 +1183,9 @@ func (h AddOps[S, T]) Add(delta T) Set[S] {
 	return Set[S]{
 		valid: true,
 		col:   h.col,
-		build: func(nextArg func(any) string) string { return h.col + " = " + h.col + " + " + nextArg(delta) },
+		build: func(nextArg func(any) string) string {
+			return h.col + " = COALESCE(" + h.col + ", 0) + " + nextArg(delta)
+		},
 	}
 }
 

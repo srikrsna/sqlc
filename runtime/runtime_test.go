@@ -86,6 +86,18 @@ func TestRuntimeFiltersAndCombinators(t *testing.T) {
 	if got2 := runtime.BuildWhere(genericPred, da2.Add); got2 != "((TRUE) AND (NOT (FALSE)) AND (id = $1))" {
 		t.Fatalf("generic combinators: got %q", got2)
 	}
+
+	// Empty In() must evaluate to FALSE; empty NotIn() must evaluate to TRUE.
+	da3 := runtime.NewArgs()
+	if gotIn := runtime.BuildWhere(score.In(), da3.Add); gotIn != "(FALSE)" {
+		t.Fatalf("empty In(): got %q, want (FALSE)", gotIn)
+	}
+	if gotNotIn := runtime.BuildWhere(score.NotIn(), da3.Add); gotNotIn != "(TRUE)" {
+		t.Fatalf("empty NotIn(): got %q, want (TRUE)", gotNotIn)
+	}
+	if len(da3.Values()) != 0 {
+		t.Fatalf("empty In()/NotIn() should bind 0 args, got %#v", da3.Values())
+	}
 }
 
 func TestRuntimePaginate(t *testing.T) {
@@ -180,12 +192,18 @@ func TestRuntimePaginate(t *testing.T) {
 		{
 			name:    "ZeroTokenFailsClosed",
 			pred:    runtime.Paginate(score.PageAsc(1), runtime.PageToken[testScope]{}),
-			wantSQL: "FALSE",
+			wantSQL: "(FALSE)",
+		},
+		{
+			name:     "ZeroTokenFailsClosedInsideAnd",
+			pred:     runtime.And(runtime.NewText[testScope]("name").Eq("a"), runtime.Paginate(score.PageAsc(1), runtime.PageToken[testScope]{})),
+			wantSQL:  "((name = $1) AND (FALSE))",
+			wantArgs: []any{"a"},
 		},
 		{
 			name:    "ZeroHandleFailsClosed",
 			pred:    runtime.Paginate((runtime.PageOps[testScope, int64]{}).PageAsc(1), (runtime.NullPageOps[testScope, int64]{}).PageDesc(nil)),
-			wantSQL: "FALSE",
+			wantSQL: "(FALSE)",
 		},
 	}
 
@@ -214,9 +232,9 @@ func TestRuntimeSelectOrderSet(t *testing.T) {
 		colID:   "id",
 		colName: "name",
 	}
-	hID := runtime.NewSelect[testScope, string](colID)
-	hName := runtime.NewSelect[testScope, string](colName)
-	hBad := runtime.NewSelect[testScope, string](99)
+	hID := runtime.NewSelect[testScope](colID)
+	hName := runtime.NewSelect[testScope](colName)
+	hBad := runtime.NewSelect[testScope](99)
 
 	// Select default, subset (passing handles directly without .Col()), nil, and invalid column error.
 	if s, err := runtime.AssembleSelect[testScope](nil, exprs[:], "id, name", "Q"); err != nil || s != "id, name" {
@@ -237,6 +255,31 @@ func TestRuntimeSelectOrderSet(t *testing.T) {
 		t.Fatalf("unexpected ColID: %v", runtime.ColID[testScope](hName))
 	}
 
+	// Lazy parameter SELECT and ORDER BY builders.
+	selExprs := [...]runtime.SelectExpr{
+		colID:   {Expr: "id"},
+		colName: {Build: func(nextArg func(any) string) string { return "(name = " + nextArg("needle") + ") AS hit" }},
+	}
+	var daSel runtime.Args
+	if s, err := runtime.AssembleSelectExpr([]runtime.Column[testScope]{hID}, selExprs[:], func(nextArg func(any) string) string {
+		return "id, (name = " + nextArg("needle") + ") AS hit"
+	}, daSel.Add, "Q"); err != nil || s != "id" || len(daSel.Values()) != 0 {
+		t.Fatalf("AssembleSelectExpr omitting lazy col: sql=%q args=%v err=%v", s, daSel.Values(), err)
+	}
+	if s, err := runtime.AssembleSelectExpr([]runtime.Column[testScope]{hID, hName}, selExprs[:], func(nextArg func(any) string) string {
+		return "id, (name = " + nextArg("needle") + ") AS hit"
+	}, daSel.Add, "Q"); err != nil || s != "id, (name = $1) AS hit" || len(daSel.Values()) != 1 {
+		t.Fatalf("AssembleSelectExpr including lazy col: sql=%q args=%v err=%v", s, daSel.Values(), err)
+	}
+	if s, err := runtime.AssembleSelectExpr[testScope](nil, selExprs[:], func(nextArg func(any) string) string {
+		return "id, (name = " + nextArg("needle") + ") AS hit"
+	}, daSel.Add, "Q"); err != nil || s != "id, (name = $2) AS hit" || len(daSel.Values()) != 2 {
+		t.Fatalf("AssembleSelectExpr default: sql=%q args=%v err=%v", s, daSel.Values(), err)
+	}
+	if _, err := runtime.AssembleSelectExpr([]runtime.Column[testScope]{hBad}, selExprs[:], func(func(any) string) string { return "" }, daSel.Add, "Q"); err == nil {
+		t.Fatal("expected error for invalid column in AssembleSelectExpr")
+	}
+
 	// Order assembly.
 	ord := runtime.NewOrder[testScope]("name")
 	if got := runtime.AssembleOrder[testScope](nil, "ORDER BY id ASC"); got != "ORDER BY id ASC" {
@@ -244,6 +287,17 @@ func TestRuntimeSelectOrderSet(t *testing.T) {
 	}
 	if got := runtime.AssembleOrder([]runtime.Order[testScope]{ord.AscNullsFirst(), ord.DescNullsLast()}, ""); got != " ORDER BY name ASC NULLS FIRST, name DESC NULLS LAST " {
 		t.Fatalf("dynamic order: got %q", got)
+	}
+	var daOrd runtime.Args
+	if got := runtime.AssembleOrderBuild([]runtime.Order[testScope]{ord.Asc()}, func(nextArg func(any) string) string {
+		return "ORDER BY name = " + nextArg("x")
+	}, daOrd.Add); got != " ORDER BY name ASC " || len(daOrd.Values()) != 0 {
+		t.Fatalf("AssembleOrderBuild override should not bind fallback arg: got %q args=%v", got, daOrd.Values())
+	}
+	if got := runtime.AssembleOrderBuild[testScope](nil, func(nextArg func(any) string) string {
+		return "ORDER BY name = " + nextArg("x")
+	}, daOrd.Add); got != "ORDER BY name = $1" || len(daOrd.Values()) != 1 {
+		t.Fatalf("AssembleOrderBuild fallback should bind arg: got %q args=%v", got, daOrd.Values())
 	}
 
 	// Set assembly: empty error, last-write-wins, lazy fixed set override.
@@ -278,7 +332,7 @@ func TestRuntimeSelectOrderSet(t *testing.T) {
 	if lazyCalled {
 		t.Fatal("overridden fixed set Build should not have been called")
 	}
-	wantSet := "SET updated_at = now(), name = $1, bio = NULL, count = count + $2, attrs = attrs - $3::text"
+	wantSet := "SET updated_at = now(), name = $1, bio = NULL, count = COALESCE(count, 0) + $2, attrs = attrs - $3::text"
 	if gotSet != wantSet {
 		t.Fatalf("got %q, want %q", gotSet, wantSet)
 	}
@@ -350,5 +404,51 @@ func TestRuntimeOrderDir(t *testing.T) {
 				t.Fatalf("AssembleOrder = %q, want %q", sqlStr, tc.wantSQL)
 			}
 		})
+	}
+}
+
+func TestRuntimeArgsAddOnceAndArrayElems(t *testing.T) {
+	da := runtime.NewArgs("eager")
+	var slot string
+	if p1 := da.AddOnce(&slot, "shared"); p1 != "$2" {
+		t.Fatalf("first AddOnce = %q, want $2", p1)
+	}
+	if p2 := da.AddOnce(&slot, "ignored_second_call"); p2 != "$2" {
+		t.Fatalf("second AddOnce = %q, want $2", p2)
+	}
+	if len(da.Values()) != 2 || da.Values()[0] != "eager" || da.Values()[1] != "shared" {
+		t.Fatalf("unexpected Args.Values(): %#v", da.Values())
+	}
+
+	tags := runtime.NewArrayElems[testScope, string]("tags", "text")
+	da2 := runtime.NewArgs()
+	got := runtime.BuildWhere(runtime.And(
+		tags.Eq(nil),
+		tags.Eq([]string{"a", "b"}),
+		tags.Neq([]string{}),
+		tags.Neq([]string{"c"}),
+		tags.Contains("d"),
+		tags.ContainsAll(),
+		tags.ContainsAll("e", "f"),
+		tags.Overlap(),
+		tags.Overlap("g", "h"),
+	), da2.Add)
+	for _, want := range []string{
+		"tags = '{}'::text[]",
+		"tags = ARRAY[$1, $2]::text[]",
+		"tags <> '{}'::text[]",
+		"tags <> ARRAY[$3]::text[]",
+		"tags @> ARRAY[$4]::text[]",
+		"tags @> '{}'::text[]",
+		"tags @> ARRAY[$5, $6]::text[]",
+		"tags && '{}'::text[]",
+		"tags && ARRAY[$7, $8]::text[]",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in %q", want, got)
+		}
+	}
+	if len(da2.Values()) != 8 {
+		t.Fatalf("got %d args, want 8: %#v", len(da2.Values()), da2.Values())
 	}
 }

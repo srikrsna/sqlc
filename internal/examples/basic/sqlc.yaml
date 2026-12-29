@@ -1,0 +1,68 @@
+version: "2"
+plugins:
+  - name: dyn
+    env:
+      - PATH
+      - HOME
+      - GOPATH
+      - GOCACHE
+      - GOMODCACHE
+      - GOWORK
+      - GOTOOLCHAIN
+      - CGO_ENABLED
+      - CC
+      - SDKROOT
+      - TMPDIR
+    process:
+      cmd: ./sqlc-gen-dyn
+rules:
+  - name: require-update-time
+    message: "UPDATE queries must set update_time (or add -- @sqlc-vet-disable require-update-time)."
+    rule: |
+      query.sql.startsWith("UPDATE") && !query.sql.contains("update_time")
+sql:
+  - engine: postgresql
+    schema: schema.sql
+    queries: queries
+    rules:
+      - require-update-time
+    gen:
+      go:
+        package: db
+        out: db
+        sql_package: database/sql
+        overrides: &go_overrides
+          - db_type: timestamptz
+            nullable: true
+            go_type:
+              import: time
+              type: Time
+              pointer: true
+          - db_type: pg_catalog.timestamptz
+            nullable: true
+            go_type:
+              import: time
+              type: Time
+              pointer: true
+          - column: accounts.status
+            go_type: github.com/srikrsna/sqlc/internal/examples/basic/types.AccountStatus
+          - column: accounts.tags
+            go_type: github.com/srikrsna/sqlc/internal/examples/basic/types.Tags
+          - column: accounts.metadata
+            go_type: github.com/srikrsna/sqlc/internal/examples/basic/types.StringMap
+          - column: credentials.attributes
+            go_type: github.com/srikrsna/sqlc/internal/examples/basic/types.StringMap
+          - column: credentials.view_count
+            go_type: uint64
+  - engine: postgresql
+    schema: schema.sql
+    queries: dynqueries
+    rules:
+      - require-update-time
+    codegen:
+      - out: db
+        plugin: dyn
+        options:
+          package: db
+          sql_package: database/sql
+          overrides: *go_overrides

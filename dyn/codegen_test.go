@@ -270,7 +270,7 @@ RETURNING accounts.id, accounts.org_name`,
 			Cmd:      ":exec",
 			Filename: "mutations.sql",
 			Text: `DELETE FROM accounts
-WHERE (CASE WHEN $1 THEN true ELSE false END)
+WHERE (CASE WHEN org_name <> '' THEN $1 ELSE false END)
   AND coalesce(org_name, '') <> ''
   AND score IS NOT NULL
   AND ($2 IS TRUE)
