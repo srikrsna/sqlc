@@ -985,7 +985,11 @@ func fieldStructTypeExpr(fs fieldSpec) string {
 		embeds = append(embeds, filterEmbedTypes(fs.FilterScope, fs.FilterCol.Type)...)
 		if _, pageTI, ok := pageColSpec(fs); ok {
 			if pageTI.Nullable {
-				embeds = append(embeds, fmt.Sprintf("runtime.NullPageOps[%s, %s]", fs.FilterScope, pageTI.BaseGoType))
+				if strings.HasPrefix(pageTI.BaseGoType, "*") {
+					embeds = append(embeds, fmt.Sprintf("runtime.NullPtrPageOps[%s, %s]", fs.FilterScope, strings.TrimPrefix(pageTI.BaseGoType, "*")))
+				} else {
+					embeds = append(embeds, fmt.Sprintf("runtime.NullPageOps[%s, %s]", fs.FilterScope, pageTI.BaseGoType))
+				}
 			} else {
 				embeds = append(embeds, fmt.Sprintf("runtime.PageOps[%s, %s]", fs.FilterScope, pageTI.BaseGoType))
 			}
@@ -1155,7 +1159,7 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec, opts *O
 			if ti.IsArray {
 				init := fmt.Sprintf("runtime.NewArrayEq[%s, %s](%s)", scope, ti.BaseGoType, colLit)
 				if ti.NeedsPQArray {
-					init = fmt.Sprintf("runtime.NewArrayEqWrap[%s, %s](%s, func(v %s) any { return pq.Array(v) })", scope, ti.BaseGoType, colLit, ti.BaseGoType)
+					init = fmt.Sprintf("runtime.NewArrayEqWrap[%s, %s](%s, %s)", scope, ti.BaseGoType, colLit, pqArrayWrapFuncExpr(ti.BaseGoType))
 				}
 				parts = append(parts, struct{ field, init string }{
 					field: "ArrayEqOps",
@@ -1177,10 +1181,17 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec, opts *O
 		if pageExpr, pageTI, ok := pageColSpec(fs); ok {
 			pageLit := strconv.Quote(pageExpr)
 			if pageTI.Nullable {
-				parts = append(parts, struct{ field, init string }{
-					field: "NullPageOps",
-					init:  fmt.Sprintf("runtime.NewNullPage[%s, %s](%s)", scope, pageTI.BaseGoType, pageLit),
-				})
+				if strings.HasPrefix(pageTI.BaseGoType, "*") {
+					parts = append(parts, struct{ field, init string }{
+						field: "NullPtrPageOps",
+						init:  fmt.Sprintf("runtime.NewNullPtrPage[%s, %s](%s)", scope, strings.TrimPrefix(pageTI.BaseGoType, "*"), pageLit),
+					})
+				} else {
+					parts = append(parts, struct{ field, init string }{
+						field: "NullPageOps",
+						init:  fmt.Sprintf("runtime.NewNullPage[%s, %s](%s)", scope, pageTI.BaseGoType, pageLit),
+					})
+				}
 			} else {
 				parts = append(parts, struct{ field, init string }{
 					field: "PageOps",
@@ -1207,7 +1218,7 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec, opts *O
 		ti := fs.UpdateCol.Type
 		setInit := fmt.Sprintf("runtime.NewSet[%s, %s](%s)", scope, ti.BaseGoType, colLit)
 		if ti.NeedsPQArray {
-			setInit = fmt.Sprintf("runtime.NewSetWrap[%s, %s](%s, func(v %s) any { return pq.Array(v) })", scope, ti.BaseGoType, colLit, ti.BaseGoType)
+			setInit = fmt.Sprintf("runtime.NewSetWrap[%s, %s](%s, %s)", scope, ti.BaseGoType, colLit, pqArrayWrapFuncExpr(ti.BaseGoType))
 		}
 		parts = append(parts, struct{ field, init string }{
 			field: "SetOps",
@@ -1243,6 +1254,13 @@ func writeFieldInit(b *bytes.Buffer, target, qName string, fs fieldSpec, opts *O
 	for _, p := range parts {
 		fmt.Fprintf(b, "\t%s.%s = %s\n", target, p.field, p.init)
 	}
+}
+
+func pqArrayWrapFuncExpr(goType string) string {
+	if strings.HasPrefix(goType, "*") {
+		return fmt.Sprintf("func(v %s) any { if v == nil { return nil }; return pq.Array(*v) }", goType)
+	}
+	return fmt.Sprintf("func(v %s) any { return pq.Array(v) }", goType)
 }
 
 func staticParamArgExpr(sp StaticParam) string {

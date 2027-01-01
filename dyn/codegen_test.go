@@ -511,3 +511,121 @@ WHERE org_name = $1 AND $2 -- trailing comment`,
 		})
 	}
 }
+
+func TestPointerOverridesCodegen(t *testing.T) {
+	accTable := &plugin.Identifier{Schema: "public", Name: "accounts"}
+	cat := &plugin.Catalog{
+		DefaultSchema: "public",
+		Schemas: []*plugin.Schema{{
+			Name: "public",
+			Tables: []*plugin.Table{{
+				Rel: accTable,
+				Columns: []*plugin.Column{
+					{Name: "id", NotNull: true, Table: accTable, Type: &plugin.Identifier{Name: "text"}},
+					{Name: "opt_label", NotNull: false, Table: accTable, Type: &plugin.Identifier{Name: "text"}},
+					{Name: "address", NotNull: true, Table: accTable, Type: &plugin.Identifier{Name: "jsonb"}},
+					{Name: "expires_in", NotNull: false, Table: accTable, Type: &plugin.Identifier{Name: "jsonb"}},
+					{Name: "ordered_at", NotNull: false, Table: accTable, Type: &plugin.Identifier{Name: "timestamptz"}},
+					{Name: "tags", NotNull: true, IsArray: true, ArrayDims: 1, Table: accTable, Type: &plugin.Identifier{Name: "text"}},
+				},
+			}},
+		}},
+	}
+
+	optsJSON := `{
+		"package": "store",
+		"sql_package": "database/sql",
+		"overrides": [
+			{"db_type": "text", "nullable": true, "go_type": {"type": "string", "pointer": true}},
+			{"column": "accounts.address", "go_type": {"import": "example.com/pkg/db", "package": "db", "type": "PostalAddress", "pointer": true}},
+			{"column": "accounts.expires_in", "go_type": {"import": "example.com/pkg/coltypes", "package": "coltypes", "type": "CalendarDuration", "pointer": true}},
+			{"column": "accounts.ordered_at", "go_type": {"import": "example.com/pkg/coltypes", "package": "coltypes", "type": "OrderedStamp", "pointer": true}},
+			{"column": "accounts.tags", "go_type": "*[]string"}
+		]
+	}`
+
+	req := &plugin.GenerateRequest{
+		Catalog:       cat,
+		PluginOptions: []byte(optsJSON),
+		Queries: []*plugin.Query{
+			{
+				Name:     "UpdateAccountPtrs",
+				Cmd:      ":execrows",
+				Filename: "ptrs.sql",
+				Comments: []string{" dynamic: update(*)"},
+				Text:     "UPDATE accounts SET id = id WHERE $1",
+				Params: []*plugin.Parameter{{
+					Number: 1,
+					Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "bool"}},
+				}},
+			},
+			{
+				Name:     "ListAccountPtrs",
+				Cmd:      ":many",
+				Filename: "ptrs.sql",
+				Comments: []string{" dynamic: select, order"},
+				Text:     "SELECT id, opt_label, address, expires_in, ordered_at, tags FROM accounts WHERE $1",
+				Columns: []*plugin.Column{
+					{Name: "id", NotNull: true, Table: accTable, Type: &plugin.Identifier{Name: "text"}},
+					{Name: "opt_label", NotNull: false, Table: accTable, Type: &plugin.Identifier{Name: "text"}},
+					{Name: "address", NotNull: true, Table: accTable, Type: &plugin.Identifier{Name: "jsonb"}},
+					{Name: "expires_in", NotNull: false, Table: accTable, Type: &plugin.Identifier{Name: "jsonb"}},
+					{Name: "ordered_at", NotNull: false, Table: accTable, Type: &plugin.Identifier{Name: "timestamptz"}},
+					{Name: "tags", NotNull: true, IsArray: true, ArrayDims: 1, Table: accTable, Type: &plugin.Identifier{Name: "text"}},
+				},
+				Params: []*plugin.Parameter{{
+					Number: 1,
+					Column: &plugin.Column{Name: "__filter", IsNamedParam: true, Type: &plugin.Identifier{Name: "bool"}},
+				}},
+			},
+		},
+	}
+
+	resp, err := dyn.Generate(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	if len(resp.Files) != 1 {
+		t.Fatalf("expected 1 file, got %d", len(resp.Files))
+	}
+	src := string(resp.Files[0].Contents)
+	fset := token.NewFileSet()
+	if _, err := parser.ParseFile(fset, resp.Files[0].Name, src, parser.AllErrors); err != nil {
+		t.Fatalf("generated code does not parse: %v\n%s", err, src)
+	}
+
+	for _, want := range []string{
+		// db_type nullable: true + pointer: true strips * -> string + ClearOps + NullPageOps[S, string]
+		`f.OptLabel.TextOps = runtime.NewText[updateAccountPtrsScope]("opt_label")`,
+		`f.OptLabel.SetOps = runtime.NewSet[updateAccountPtrsScope, string]("opt_label")`,
+		`f.OptLabel.ClearOps = runtime.NewClear[updateAccountPtrsScope]("opt_label")`,
+		`f.OptLabel.NullPageOps = runtime.NewNullPage[updateAccountPtrsScope, string]("opt_label")`,
+		// NOT NULL column inherent pointer (with reserved pkg name "db" rewritten to "db1") preserves *
+		`db1 "example.com/pkg/db"`,
+		`f.Address.JSONOps = runtime.NewJSON[updateAccountPtrsScope, *db1.PostalAddress]("address")`,
+		`f.Address.SetOps = runtime.NewSet[updateAccountPtrsScope, *db1.PostalAddress]("address")`,
+		// Nullable column inherent pointer preserves * AND still gets NullOps + ClearOps
+		`f.ExpiresIn.JSONOps = runtime.NewJSON[updateAccountPtrsScope, *coltypes.CalendarDuration]("expires_in")`,
+		`f.ExpiresIn.NullOps = runtime.NewNull[updateAccountPtrsScope]("expires_in")`,
+		`f.ExpiresIn.SetOps = runtime.NewSet[updateAccountPtrsScope, *coltypes.CalendarDuration]("expires_in")`,
+		`f.ExpiresIn.ClearOps = runtime.NewClear[updateAccountPtrsScope]("expires_in")`,
+		// Nullable ordered inherent pointer uses NullPtrPageOps[S, T] (NOT NullPageOps[S, *T] which would take **T)
+		`f.OrderedAt.OrderedOps = runtime.NewOrdered[listAccountPtrsScope, *coltypes.OrderedStamp]("ordered_at")`,
+		`f.OrderedAt.NullPtrPageOps = runtime.NewNullPtrPage[listAccountPtrsScope, coltypes.OrderedStamp]("ordered_at")`,
+		// Inherent *[]string array SetOps uses nil-safe pq.Array wrapper
+		"runtime.NewSetWrap[updateAccountPtrsScope, *[]string](\"tags\", func(v *[]string) any {\n\t\tif v == nil {\n\t\t\treturn nil\n\t\t}\n\t\treturn pq.Array(*v)\n\t})",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("expected generated code to contain:\n  %s\n\nfull output:\n%s", want, src)
+		}
+	}
+	for _, forbid := range []string{
+		`NewSet[updateAccountPtrsScope, db1.PostalAddress]`,
+		`NewSet[updateAccountPtrsScope, coltypes.CalendarDuration]`,
+		`NullPageOps[listAccountPtrsScope, *coltypes.OrderedStamp]`,
+	} {
+		if strings.Contains(src, forbid) {
+			t.Errorf("generated code must NOT contain %q", forbid)
+		}
+	}
+}

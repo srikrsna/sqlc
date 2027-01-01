@@ -450,6 +450,57 @@ func (p NullPageOps[S, T]) Page(v *T, dir OrderDir) PageToken[S] {
 	return PageToken[S]{valid: true, eq: ord.Eq(val), after: cmp, desc: desc}
 }
 
+// NullPtrPageOps provides nullable-aware keyset pagination token constructors for a
+// nullable ordered column whose inherent Go type is already a pointer (*T).
+// Unlike NullPageOps, it passes *T directly to SQL predicates without dereferencing,
+// preserving pointer-receiver driver.Valuer implementations and avoiding value copies
+// of noCopy types (such as protobuf structs).
+type NullPtrPageOps[Scope, T any] struct {
+	col string
+}
+
+// NewNullPtrPage creates a NullPtrPageOps handle for a nullable ordered column whose
+// base Go type is inherently *T.
+func NewNullPtrPage[S, T any](col string) NullPtrPageOps[S, T] {
+	return NullPtrPageOps[S, T]{col: col}
+}
+
+// PageAsc creates an ascending (NULLS LAST) keyset pagination token for this nullable pointer column.
+func (p NullPtrPageOps[S, T]) PageAsc(v *T) PageToken[S] {
+	return p.Page(v, Asc)
+}
+
+// PageDesc creates a descending (NULLS FIRST) keyset pagination token for this nullable pointer column.
+func (p NullPtrPageOps[S, T]) PageDesc(v *T) PageToken[S] {
+	return p.Page(v, Desc)
+}
+
+// Page creates a keyset pagination token in the given OrderDir for this nullable pointer column.
+func (p NullPtrPageOps[S, T]) Page(v *T, dir OrderDir) PageToken[S] {
+	if p.col == "" {
+		return PageToken[S]{}
+	}
+	ord := OrderedOps[S, *T]{EqOps: EqOps[S, *T]{col: p.col}}
+	null := NullOps[S]{col: p.col}
+	desc := dir == Desc || dir == DescNullsFirst || dir == DescNullsLast
+	nullsFirst := dir == Desc || dir == DescNullsFirst || dir == AscNullsFirst
+	if v == nil {
+		if nullsFirst {
+			return PageToken[S]{valid: true, eq: null.IsNull(), after: null.IsNotNull(), desc: desc}
+		}
+		// NULLS LAST: nothing sorts after NULL; only subsequent tie-breaker tokens can advance.
+		return PageToken[S]{valid: true, eq: null.IsNull(), desc: desc}
+	}
+	cmp := ord.Gt(v)
+	if desc {
+		cmp = ord.Lt(v)
+	}
+	if !nullsFirst {
+		cmp = Or(cmp, null.IsNull())
+	}
+	return PageToken[S]{valid: true, eq: ord.Eq(v), after: cmp, desc: desc}
+}
+
 // Paginate builds a keyset pagination predicate from ordered cursor tokens.
 //
 // When all tokens are non-null and share the same direction (all ASC or all DESC),

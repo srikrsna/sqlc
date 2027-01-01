@@ -1735,3 +1735,351 @@ func TestReviewRound2OnPostgres(t *testing.T) {
 }
 `
 }
+
+// TestInherentPointerOverridePostgres reproduces issue #1 on real PostgreSQL 16:
+// pointer-only noCopy structs (embedding sync.Mutex, implementing driver.Valuer
+// and sql.Scanner on pointer receivers) mapped via column overrides with
+// pointer: true on both NOT NULL and nullable columns (including ordered
+// nullable columns using NullPtrPageOps), verified with `go vet` (no copylocks)
+// and real PostgreSQL execution under database/sql (pgx/v5/stdlib).
+func TestInherentPointerOverridePostgres(t *testing.T) {
+	projDir := t.TempDir()
+
+	schemaSQL := `
+CREATE TABLE accounts (
+	id text PRIMARY KEY,
+	opt_label text,
+	address jsonb NOT NULL DEFAULT '{}'::jsonb,
+	expires_in jsonb,
+	ordered_at timestamptz
+);
+`
+	staticSQL := `
+-- name: GetAccountByID :one
+SELECT * FROM accounts WHERE id = $1;
+`
+	dynSQL := `
+-- name: ListAccountsPtr :many
+-- dynamic: select, order
+SELECT id, opt_label, address, expires_in, ordered_at
+FROM accounts
+WHERE sqlc.arg('__filter')
+ORDER BY id ASC;
+
+-- name: UpdateAccountPtr :execrows
+-- dynamic: update(*)
+UPDATE accounts
+SET id = id
+WHERE sqlc.arg('__filter');
+`
+	dsn := createTestDatabase(t, "ptr_ov", schemaSQL)
+
+	goMod := `module example.com/ptrov
+
+go 1.27.0
+
+require (
+	github.com/jackc/pgx/v5 v5.9.2
+	github.com/srikrsna/sqlc v0.0.0
+)
+
+replace github.com/srikrsna/sqlc => ` + repoRoot + "\n"
+
+	// Structs embed sync.Mutex (same noCopy semantics as protoimpl.MessageState)
+	// and implement driver.Valuer / sql.Scanner strictly on pointer receivers.
+	coltypesGo := `package coltypes
+
+import (
+	"database/sql/driver"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"time"
+)
+
+type PostalAddress struct {
+	mu   sync.Mutex
+	City string ` + "`json:\"city\"`" + `
+}
+
+func (a *PostalAddress) Value() (driver.Value, error) {
+	if a == nil {
+		return nil, nil
+	}
+	b, err := json.Marshal(struct {
+		City string ` + "`json:\"city\"`" + `
+	}{City: a.City})
+	if err != nil {
+		return nil, err
+	}
+	return string(b), nil
+}
+
+func (a *PostalAddress) Scan(src any) error {
+	if src == nil {
+		return nil
+	}
+	var b []byte
+	switch v := src.(type) {
+	case []byte:
+		b = v
+	case string:
+		b = []byte(v)
+	default:
+		return fmt.Errorf("PostalAddress.Scan: %T", src)
+	}
+	var tmp struct {
+		City string ` + "`json:\"city\"`" + `
+	}
+	if err := json.Unmarshal(b, &tmp); err != nil {
+		return err
+	}
+	a.City = tmp.City
+	return nil
+}
+
+type CalendarDuration struct {
+	mu   sync.Mutex
+	Days int ` + "`json:\"days\"`" + `
+}
+
+func (d *CalendarDuration) Value() (driver.Value, error) {
+	if d == nil {
+		return nil, nil
+	}
+	b, err := json.Marshal(struct {
+		Days int ` + "`json:\"days\"`" + `
+	}{Days: d.Days})
+	if err != nil {
+		return nil, err
+	}
+	return string(b), nil
+}
+
+func (d *CalendarDuration) Scan(src any) error {
+	if src == nil {
+		return nil
+	}
+	var b []byte
+	switch v := src.(type) {
+	case []byte:
+		b = v
+	case string:
+		b = []byte(v)
+	default:
+		return fmt.Errorf("CalendarDuration.Scan: %T", src)
+	}
+	var tmp struct {
+		Days int ` + "`json:\"days\"`" + `
+	}
+	if err := json.Unmarshal(b, &tmp); err != nil {
+		return err
+	}
+	d.Days = tmp.Days
+	return nil
+}
+
+type OrderedStamp struct {
+	mu sync.Mutex
+	At time.Time
+}
+
+func (s *OrderedStamp) Value() (driver.Value, error) {
+	if s == nil {
+		return nil, nil
+	}
+	return s.At, nil
+}
+
+func (s *OrderedStamp) Scan(src any) error {
+	if src == nil {
+		return nil
+	}
+	t, ok := src.(time.Time)
+	if !ok {
+		return fmt.Errorf("OrderedStamp.Scan: %T", src)
+	}
+	s.At = t
+	return nil
+}
+`
+
+	sqlcYAML := `version: "2"
+plugins:
+  - name: dyn
+    process:
+      cmd: ` + pluginBin + `
+sql:
+  - engine: postgresql
+    schema: schema.sql
+    queries: static
+    gen:
+      go:
+        package: store
+        out: store
+        sql_package: database/sql
+        overrides: &ov
+          - db_type: text
+            nullable: true
+            go_type:
+              type: string
+              pointer: true
+          - column: accounts.address
+            go_type:
+              import: example.com/ptrov/coltypes
+              package: coltypes
+              type: PostalAddress
+              pointer: true
+          - column: accounts.expires_in
+            go_type:
+              import: example.com/ptrov/coltypes
+              package: coltypes
+              type: CalendarDuration
+              pointer: true
+          - column: accounts.ordered_at
+            go_type:
+              import: example.com/ptrov/coltypes
+              package: coltypes
+              type: OrderedStamp
+              pointer: true
+  - engine: postgresql
+    schema: schema.sql
+    queries: dynamic
+    codegen:
+      - out: store
+        plugin: dyn
+        options:
+          package: store
+          sql_package: database/sql
+          overrides: *ov
+`
+
+	testSrc := `package store
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"testing"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"example.com/ptrov/coltypes"
+)
+
+func TestPointerOverridesOnPostgres(t *testing.T) {
+	ctx := context.Background()
+	conn, err := sql.Open("pgx", os.Getenv("TEST_PG_DSN"))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	t1 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	t2 := t1.Add(24 * time.Hour)
+	for _, s := range []struct {
+		sql  string
+		args []any
+	}{
+		{"INSERT INTO accounts (id, opt_label, address, expires_in, ordered_at) VALUES ('a1', 'lbl1', '{\"city\":\"NYC\"}', '{\"days\":30}', $1)", []any{t1}},
+		{"INSERT INTO accounts (id, opt_label, address, expires_in, ordered_at) VALUES ('a2', NULL, '{\"city\":\"SF\"}', NULL, $1)", []any{t2}},
+		{"INSERT INTO accounts (id, opt_label, address, expires_in, ordered_at) VALUES ('a3', NULL, '{\"city\":\"LA\"}', NULL, NULL)", nil},
+	} {
+		if _, err := conn.ExecContext(ctx, s.sql, s.args...); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+
+	q := New(conn)
+
+	// 1. Dynamic UPDATE with pointer-only noCopy Valuer types + Clear() + nullable db_type string Set.
+	uf := UpdateAccountPtrFields
+	n, err := q.UpdateAccountPtr(ctx, UpdateAccountPtrParams{
+		Filter: uf.ID.Eq("a1"),
+		Set: []UpdateAccountPtrSet{
+			uf.OptLabel.Set("updated_label"),
+			uf.Address.Set(&coltypes.PostalAddress{City: "Boston"}),
+			uf.ExpiresIn.Set(&coltypes.CalendarDuration{Days: 90}),
+		},
+	})
+	if err != nil || n != 1 {
+		t.Fatalf("UpdateAccountPtr set: n=%d err=%v", n, err)
+	}
+	// Clear nullable inherent pointer column.
+	n, err = q.UpdateAccountPtr(ctx, UpdateAccountPtrParams{
+		Filter: uf.ID.Eq("a1"),
+		Set:    []UpdateAccountPtrSet{uf.ExpiresIn.Clear()},
+	})
+	if err != nil || n != 1 {
+		t.Fatalf("UpdateAccountPtr clear: n=%d err=%v", n, err)
+	}
+
+	// 2. Dynamic SELECT + JSONOps.ContainsJSON(&PostalAddress) + NullOps + NullPtrPageOps.PageAsc(&OrderedStamp).
+	lf := ListAccountsPtrFields
+	rows, err := q.ListAccountsPtr(ctx, ListAccountsPtrParams{
+		Filter: lf.And(
+			lf.Address.ContainsJSON(&coltypes.PostalAddress{City: "Boston"}),
+			lf.ExpiresIn.IsNull(),
+		),
+	})
+	if err != nil || len(rows) != 1 || rows[0].ID != "a1" || rows[0].Address.City != "Boston" || rows[0].ExpiresIn != nil || *rows[0].OptLabel != "updated_label" {
+		t.Fatalf("ListAccountsPtr Boston: rows=%#v err=%v", rows, err)
+	}
+
+	// 3. Keyset pagination on nullable ordered inherent pointer column (NullPtrPageOps takes *OrderedStamp directly).
+	page2, err := q.ListAccountsPtr(ctx, ListAccountsPtrParams{
+		Filter:  lf.Paginate(lf.OrderedAt.PageAsc(&coltypes.OrderedStamp{At: t1}), lf.ID.PageAsc("a1")),
+		OrderBy: []ListAccountsPtrOrder{lf.OrderedAt.Asc(), lf.ID.Asc()},
+	})
+	if err != nil || len(page2) != 2 || page2[0].ID != "a2" || page2[1].ID != "a3" {
+		t.Fatalf("ListAccountsPtr NullPtrPageOps Asc after t1: rows=%#v err=%v", page2, err)
+	}
+	// Nil cursor in DESC (NULLS FIRST) starts at a3 (NULL) and advances to a2, a1.
+	descAfterNil, err := q.ListAccountsPtr(ctx, ListAccountsPtrParams{
+		Filter:  lf.Paginate(lf.OrderedAt.PageDesc(nil), lf.ID.PageAsc("a3")),
+		OrderBy: []ListAccountsPtrOrder{lf.OrderedAt.Desc(), lf.ID.Asc()},
+	})
+	if err != nil || len(descAfterNil) != 2 || descAfterNil[0].ID != "a2" || descAfterNil[1].ID != "a1" {
+		t.Fatalf("ListAccountsPtr NullPtrPageOps Desc after nil: rows=%#v err=%v", descAfterNil, err)
+	}
+}
+`
+
+	for _, dir := range []string{"static", "dynamic", "coltypes"} {
+		if err := os.MkdirAll(filepath.Join(projDir, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, content := range map[string]string{
+		"go.mod":               goMod,
+		"schema.sql":           schemaSQL,
+		"static/queries.sql":   staticSQL,
+		"dynamic/queries.sql":  dynSQL,
+		"sqlc.yaml":            sqlcYAML,
+		"coltypes/coltypes.go": coltypesGo,
+	} {
+		if err := os.WriteFile(filepath.Join(projDir, path), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	genCmd := exec.Command(sqlcBin, "generate")
+	genCmd.Dir = projDir
+	if out, err := genCmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlc generate failed: %v\n%s", err, out)
+	}
+
+	if err := os.WriteFile(filepath.Join(projDir, "store", "ptr_test.go"), []byte(testSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run go vet explicitly (checks copylocks on sync.Mutex-embedding types!) AND go test on Postgres 16.
+	runGeneratedPackageTests(t, projDir, dsn)
+	vetCmd := exec.Command("go", "vet", "./...")
+	vetCmd.Dir = projDir
+	vetCmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := vetCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go vet failed (copylocks or type error): %v\n%s", err, out)
+	}
+}

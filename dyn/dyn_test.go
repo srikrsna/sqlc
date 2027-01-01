@@ -276,15 +276,21 @@ func TestTypeResolutionAndModelMatching(t *testing.T) {
 		}
 	}
 
-	// Test override edge cases: *[]T vs []*T, integer normalization, custom named array override (e.g. entity.Parent).
+	// Test override edge cases: *[]T vs []*T, integer normalization, custom named array override (e.g. entity.Parent),
+	// nullable db_type pointer stripping vs inherent column pointer preservation (issue #1).
 	optsOv, err := dyn.ParseOptions(&plugin.GenerateRequest{
 		Catalog: cat,
 		PluginOptions: []byte(`{
 			"overrides": [
 				{"db_type":"integer","nullable":false,"go_type":"int"},
+				{"db_type":"timestamptz","nullable":true,"go_type":{"import":"time","type":"Time","pointer":true}},
 				{"column":"widgets.parent","nullable":false,"go_type":"*[]string"},
+				{"column":"widgets.opt_parent","nullable":true,"go_type":"*[]string"},
 				{"column":"widgets.matrix","nullable":false,"go_type":"[]*string"},
-				{"column":"widgets.tags","nullable":false,"go_type":"github.com/calipy/app/entity.Parent"}
+				{"column":"widgets.tags","nullable":false,"go_type":"github.com/calipy/app/entity.Parent"},
+				{"column":"widgets.ptr_tags","go_type":{"import":"github.com/example/coltypes","package":"coltypes","type":"TagList","pointer":true}},
+				{"column":"widgets.address","go_type":{"import":"github.com/example/coltypes","package":"coltypes","type":"PostalAddress","pointer":true}},
+				{"column":"widgets.expires_in","go_type":{"import":"github.com/example/coltypes","package":"coltypes","type":"CalendarDuration","pointer":true}}
 			]
 		}`),
 	})
@@ -296,13 +302,35 @@ func TestTypeResolutionAndModelMatching(t *testing.T) {
 	if ti := idxOv.ResolveColumnType(intCol, optsOv); ti.FieldGoType != "int" || ti.Kind != dyn.KindInt {
 		t.Errorf("integer override: got %+v, want int/KindInt", ti)
 	}
+	// db_type override with nullable: true + pointer: true strips * for BaseGoType.
+	nullTsCol := &plugin.Column{Name: "verified_at", NotNull: false, Type: &plugin.Identifier{Name: "timestamptz"}}
+	if ti := idxOv.ResolveColumnType(nullTsCol, optsOv); ti.FieldGoType != "*time.Time" || ti.BaseGoType != "time.Time" || !ti.Nullable {
+		t.Errorf("nullable db_type pointer override: got %+v, want FieldGoType=*time.Time BaseGoType=time.Time Nullable=true", ti)
+	}
+	// Inherent pointer column overrides preserve * in BaseGoType for both NOT NULL and nullable columns.
+	addrCol := &plugin.Column{Name: "address", NotNull: true, Table: &plugin.Identifier{Name: "widgets"}, Type: &plugin.Identifier{Name: "jsonb"}}
+	if ti := idxOv.ResolveColumnType(addrCol, optsOv); ti.FieldGoType != "*coltypes.PostalAddress" || ti.BaseGoType != "*coltypes.PostalAddress" || ti.Nullable || ti.Kind != dyn.KindJSONB {
+		t.Errorf("NOT NULL inherent pointer override: got %+v, want *coltypes.PostalAddress (preserved) KindJSONB", ti)
+	}
+	expCol := &plugin.Column{Name: "expires_in", NotNull: false, Table: &plugin.Identifier{Name: "widgets"}, Type: &plugin.Identifier{Name: "jsonb"}}
+	if ti := idxOv.ResolveColumnType(expCol, optsOv); ti.FieldGoType != "*coltypes.CalendarDuration" || ti.BaseGoType != "*coltypes.CalendarDuration" || !ti.Nullable || ti.Kind != dyn.KindJSONB {
+		t.Errorf("nullable inherent pointer override: got %+v, want *coltypes.CalendarDuration (preserved) Nullable=true KindJSONB", ti)
+	}
 	parentCol := &plugin.Column{Name: "parent", NotNull: true, IsArray: true, ArrayDims: 1, Table: &plugin.Identifier{Name: "widgets"}, Type: &plugin.Identifier{Name: "text"}}
-	if ti := idxOv.ResolveColumnType(parentCol, optsOv); ti.FieldGoType != "*[]string" || ti.ElemGoType != "string" || ti.Kind != dyn.KindArray || !ti.NeedsPQArray {
-		t.Errorf("parent *[]string override: got %+v, want FieldGoType=*[]string ElemGoType=string KindArray NeedsPQArray=true", ti)
+	if ti := idxOv.ResolveColumnType(parentCol, optsOv); ti.FieldGoType != "*[]string" || ti.BaseGoType != "*[]string" || ti.ElemGoType != "string" || ti.Kind != dyn.KindArray || !ti.NeedsPQArray {
+		t.Errorf("parent *[]string override: got %+v, want FieldGoType=*[]string BaseGoType=*[]string ElemGoType=string KindArray NeedsPQArray=true", ti)
+	}
+	optParentCol := &plugin.Column{Name: "opt_parent", NotNull: false, IsArray: true, ArrayDims: 1, Table: &plugin.Identifier{Name: "widgets"}, Type: &plugin.Identifier{Name: "text"}}
+	if ti := idxOv.ResolveColumnType(optParentCol, optsOv); ti.FieldGoType != "*[]string" || ti.BaseGoType != "[]string" || ti.ElemGoType != "string" || ti.Kind != dyn.KindArray || !ti.NeedsPQArray {
+		t.Errorf("nullable opt_parent *[]string override: got %+v, want FieldGoType=*[]string BaseGoType=[]string ElemGoType=string KindArray NeedsPQArray=true", ti)
 	}
 	tagsCol := &plugin.Column{Name: "tags", NotNull: true, IsArray: true, ArrayDims: 1, Table: &plugin.Identifier{Name: "widgets"}, Type: &plugin.Identifier{Name: "text"}}
 	if ti := idxOv.ResolveColumnType(tagsCol, optsOv); ti.FieldGoType != "entity.Parent" || ti.BaseGoType != "entity.Parent" || ti.ElemGoType != "string" || ti.Kind != dyn.KindArray || ti.NeedsPQArray {
 		t.Errorf("tags entity.Parent override: got %+v, want FieldGoType=entity.Parent ElemGoType=string KindArray NeedsPQArray=false", ti)
+	}
+	ptrTagsCol := &plugin.Column{Name: "ptr_tags", NotNull: true, IsArray: true, ArrayDims: 1, Table: &plugin.Identifier{Name: "widgets"}, Type: &plugin.Identifier{Name: "text"}}
+	if ti := idxOv.ResolveColumnType(ptrTagsCol, optsOv); ti.FieldGoType != "*coltypes.TagList" || ti.BaseGoType != "*coltypes.TagList" || ti.ElemGoType != "string" || ti.Kind != dyn.KindArray || ti.NeedsPQArray {
+		t.Errorf("ptr_tags *coltypes.TagList override: got %+v, want FieldGoType=*coltypes.TagList BaseGoType=*coltypes.TagList ElemGoType=string KindArray NeedsPQArray=false", ti)
 	}
 	matrixCol := &plugin.Column{Name: "matrix", NotNull: true, IsArray: true, ArrayDims: 2, Table: &plugin.Identifier{Name: "widgets"}, Type: &plugin.Identifier{Name: "text"}}
 	if ti := idxOv.ResolveColumnType(matrixCol, optsOv); ti.FieldGoType != "[]*string" {

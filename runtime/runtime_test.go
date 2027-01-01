@@ -225,6 +225,57 @@ func TestRuntimePaginate(t *testing.T) {
 			}
 		})
 	}
+
+	// NullPtrPageOps must pass *T directly without dereferencing (for pointer-only Valuer / noCopy types).
+	type ptrCursor struct{ label string }
+	optPtr := runtime.NewNullPtrPage[testScope, ptrCursor]("opt_ptr")
+	cur := &ptrCursor{label: "k1"}
+	{
+		da := runtime.NewArgs()
+		got := runtime.BuildWhere(runtime.Paginate(optPtr.PageAsc(cur), id.PageAsc("a")), da.Add)
+		want := "(((opt_ptr > $1) OR (opt_ptr IS NULL)) OR ((opt_ptr = $2) AND (id > $3)))"
+		if got != want {
+			t.Fatalf("NullPtrPageOps Asc non-nil: got %q, want %q", got, want)
+		}
+		args := da.Values()
+		if len(args) != 3 || args[0] != cur || args[1] != cur || args[2] != "a" {
+			t.Fatalf("NullPtrPageOps Asc args should retain *ptrCursor pointer: %#v", args)
+		}
+	}
+	{
+		da := runtime.NewArgs()
+		got := runtime.BuildWhere(runtime.Paginate(optPtr.PageDesc(cur), id.PageAsc("a")), da.Add)
+		want := "((opt_ptr < $1) OR ((opt_ptr = $2) AND (id > $3)))"
+		if got != want {
+			t.Fatalf("NullPtrPageOps Desc non-nil: got %q, want %q", got, want)
+		}
+		if args := da.Values(); len(args) != 3 || args[0] != cur || args[1] != cur {
+			t.Fatalf("NullPtrPageOps Desc args: %#v", args)
+		}
+	}
+	{
+		da := runtime.NewArgs()
+		got := runtime.BuildWhere(runtime.Paginate(optPtr.PageDesc(nil), id.PageAsc("a")), da.Add)
+		want := "((opt_ptr IS NOT NULL) OR ((opt_ptr IS NULL) AND (id > $1)))"
+		if got != want {
+			t.Fatalf("NullPtrPageOps Desc nil: got %q, want %q", got, want)
+		}
+	}
+	{
+		da := runtime.NewArgs()
+		got := runtime.BuildWhere(runtime.Paginate(optPtr.PageAsc(nil), id.PageAsc("a")), da.Add)
+		want := "((opt_ptr IS NULL) AND (id > $1))"
+		if got != want {
+			t.Fatalf("NullPtrPageOps Asc nil: got %q, want %q", got, want)
+		}
+	}
+	{
+		da := runtime.NewArgs()
+		got := runtime.BuildWhere(runtime.Paginate((runtime.NullPtrPageOps[testScope, ptrCursor]{}).PageAsc(cur)), da.Add)
+		if got != "(FALSE)" {
+			t.Fatalf("NullPtrPageOps zero handle: got %q, want (FALSE)", got)
+		}
+	}
 }
 
 func TestRuntimeSelectOrderSet(t *testing.T) {

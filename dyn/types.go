@@ -271,14 +271,18 @@ func (idx *CatalogIndex) ResolveColumnType(col *plugin.Column, opts *Options) Ty
 			} else {
 				// column override specifies the complete Go type for the column as a whole.
 				fieldGo = goTyp
-				baseTyp = strings.TrimPrefix(goTyp, "*")
-				isGoSlice := strings.HasPrefix(baseTyp, "[]")
-				needsPQ = !opts.isPGX() && isGoSlice && goTyp != "[]byte"
+				baseTyp = goTyp
+				if ov.Nullable && !col.GetNotNull() {
+					baseTyp = strings.TrimPrefix(goTyp, "*")
+				}
+				sliceTyp := strings.TrimPrefix(goTyp, "*")
+				isGoSlice := strings.HasPrefix(sliceTyp, "[]")
+				needsPQ = !opts.isPGX() && isGoSlice && sliceTyp != "[]byte"
 				if dims == 1 {
 					if isGoSlice {
-						elemGo = strings.TrimPrefix(baseTyp, "[]")
+						elemGo = strings.TrimPrefix(sliceTyp, "[]")
 					} else {
-						// Custom named array type (e.g. entity.Parent implementing Valuer/Scanner):
+						// Custom named array type (e.g. entity.Parent or *coltypes.Tags implementing Valuer/Scanner):
 						// preserve 1D element operators (Contains, ContainsAll, Overlap) using the PG element Go type.
 						var elemImps []string
 						elemGo, _, _, elemImps, _ = idx.resolveScalarType(col, rawPGType, normPG, opts)
@@ -313,7 +317,10 @@ func (idx *CatalogIndex) ResolveColumnType(col *plugin.Column, opts *Options) Ty
 				ImportAliases: aliases,
 			}
 		}
-		baseTyp := strings.TrimPrefix(goTyp, "*")
+		baseTyp := goTyp
+		if ov.Nullable && !col.GetNotNull() {
+			baseTyp = strings.TrimPrefix(goTyp, "*")
+		}
 		kind := classifyPGType(rawPGType, false)
 		return TypeInfo{
 			FieldGoType:   goTyp,
